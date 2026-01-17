@@ -7,10 +7,16 @@ from anatomy.analyze.gpu_budget import compute_budget, bytes_to_gib
 from anatomy.analyze.kv_cache import format_bytes
 from anatomy.hardware.gpus import GPU_PROFILES
 from anatomy.normalize.canonical import CanonicalModelSpec
+from app.ui.hgx_diagram import render_physical_layout
 
 
-def _draw_gpu_bars(gpus: int, vram_gib: float, reserve_gib: float, weights_gib: float, kv_gib: float):
-    # Simple schematic: one stacked bar per GPU
+def _draw_gpu_bars(
+    gpus: int,
+    vram_gib: float,
+    reserve_gib: float,
+    weights_gib: float,
+    kv_gib: float,
+):
     fig = plt.figure()
     ax = plt.gca()
 
@@ -27,7 +33,7 @@ def _draw_gpu_bars(gpus: int, vram_gib: float, reserve_gib: float, weights_gib: 
 
     ax.set_xticks(xs, [f"GPU{i}" for i in xs])
     ax.set_ylabel("GiB")
-    ax.set_title("Per-GPU VRAM breakdown (schematic)")
+    ax.set_title("Per-GPU VRAM breakdown")
     ax.set_ylim(0, max(vram_gib, reserve_gib + weights_gib + kv_gib) * 1.05)
     ax.legend()
 
@@ -41,13 +47,29 @@ def gpu_budget_panel(
     seq_len: int,
     kv_dtype: str,
 ):
-    st.subheader("Multi-GPU placement + KV/weights budget")
+    st.subheader("Multi-GPU placement · KV & weights budget")
 
+    # -----------------------------
+    # Hardware + topology controls
+    # -----------------------------
     c1, c2, c3, c4 = st.columns(4)
+
     with c1:
-        gpu_name = st.selectbox("GPU profile", list(GPU_PROFILES.keys()), index=0, key="gpu_profile")
+        gpu_name = st.selectbox(
+            "GPU profile",
+            list(GPU_PROFILES.keys()),
+            index=0,
+            key="gpu_profile",
+        )
+
     with c2:
-        gpus = st.number_input("GPU count", min_value=1, value=4, step=1, key="gpu_count")
+        gpus = st.number_input(
+            "GPU count",
+            min_value=1,
+            value=4,
+            step=1,
+            key="gpu_count",
+        )
 
     with c3:
         tp_default = st.session_state.get("tp_recommended", min(4, int(gpus)))
@@ -58,23 +80,36 @@ def gpu_budget_panel(
             step=1,
             key="tp_input",
         )
-        # keep TP <= GPU count
-        if int(tp) > int(gpus):
-            tp = int(gpus)
+        if tp > gpus:
+            tp = gpus
 
     with c4:
-        reserve_pct = st.slider("VRAM reserve %", min_value=0, max_value=50, value=15, step=5, key="vram_reserve") / 100.0
+        reserve_pct = (
+            st.slider(
+                "VRAM reserve %",
+                min_value=0,
+                max_value=50,
+                value=15,
+                step=5,
+                key="vram_reserve_pct",
+            )
+            / 100.0
+        )
 
     st.caption(
-        "Assumptions: TP shards weights. KV may be replicated (worst-case) or sharded by TP (best-case). "
-        "Different inference engines can differ; treat this as an analyzer with adjustable assumptions."
+        "Weights are typically TP-sharded. KV cache may be replicated (worst-case) "
+        "or TP-sharded (best-case, engine-aware)."
     )
 
+    # -----------------------------
+    # Placement assumptions
+    # -----------------------------
     m1, m2 = st.columns(2)
+
     with m1:
         weights_mode_label = st.selectbox(
             "Weights placement",
-            ["tp_sharded (typical TP)", "replicated (worst-case)"],
+            ["tp_sharded (typical)", "replicated (worst-case)"],
             index=0,
             key="weights_mode_label",
         )
@@ -82,8 +117,8 @@ def gpu_budget_panel(
 
     with m2:
         kv_mode_label = st.selectbox(
-            "KV placement",
-            ["tp_sharded (best-case, TP-aware)", "replicated (worst-case)"],
+            "KV cache placement",
+            ["tp_sharded (best-case)", "replicated (worst-case)"],
             index=0,
             key="kv_mode_label",
         )
@@ -91,12 +126,14 @@ def gpu_budget_panel(
 
     prof = GPU_PROFILES[gpu_name]
 
-    # Recommend the smallest TP (<= GPU count) that fits under current assumptions
+    # -----------------------------
+    # Recommend TP button
+    # -----------------------------
     if st.button("Recommend TP to fit", width="stretch", key="recommend_tp"):
-        best = None
+        best_tp = None
         for t in range(1, int(gpus) + 1):
             r = compute_budget(
-                spec,
+                spec=spec,
                 gpus=int(gpus),
                 tp=t,
                 vram_gib=float(prof.vram_gib),
@@ -109,18 +146,21 @@ def gpu_budget_panel(
                 kv_mode=kv_mode,            # type: ignore
             )
             if r.fits:
-                best = t
+                best_tp = t
                 break
 
-        if best is not None:
-            st.success(f"Recommended TP: **{best}** (smallest TP that fits)")
-            st.session_state["tp_recommended"] = best
+        if best_tp is not None:
+            st.success(f"Recommended TP: **{best_tp}**")
+            st.session_state["tp_recommended"] = best_tp
             st.rerun()
         else:
-            st.error("No TP value up to GPU count fits with current assumptions.")
+            st.error("No TP value up to GPU count fits under current assumptions.")
 
+    # -----------------------------
+    # Final budget computation
+    # -----------------------------
     res = compute_budget(
-        spec,
+        spec=spec,
         gpus=int(gpus),
         tp=int(tp),
         vram_gib=float(prof.vram_gib),
@@ -133,6 +173,9 @@ def gpu_budget_panel(
         kv_mode=kv_mode,            # type: ignore
     )
 
+    # -----------------------------
+    # Metrics
+    # -----------------------------
     a, b, c, d = st.columns(4)
     a.metric("VRAM / GPU", f"{prof.vram_gib:.0f} GiB")
     b.metric("Usable / GPU", f"{bytes_to_gib(res.usable_bytes):.2f} GiB")
@@ -146,18 +189,30 @@ def gpu_budget_panel(
     )
 
     if res.max_seq_under_budget is not None:
-        st.info(f"Max context under VRAM budget (approx): **{res.max_seq_under_budget:,} tokens**")
+        st.info(f"Max context under VRAM budget: **{res.max_seq_under_budget:,} tokens**")
 
     if res.notes:
         st.caption(res.notes)
 
-    # Draw schematic “physical” layout: 1 bar per GPU
+    # -----------------------------
+    # Visuals
+    # -----------------------------
     _draw_gpu_bars(
         gpus=int(gpus),
         vram_gib=float(prof.vram_gib),
         reserve_gib=bytes_to_gib(res.reserve_bytes),
         weights_gib=bytes_to_gib(res.weights_per_gpu),
         kv_gib=bytes_to_gib(res.kv_per_gpu),
+    )
+
+    st.markdown("#### Physical layout (HGX-style schematic)")
+    render_physical_layout(
+        gpu_profile_name=prof.name,
+        gpus=int(gpus),
+        vram_bytes=res.vram_bytes,
+        reserve_bytes=res.reserve_bytes,
+        weights_per_gpu=res.weights_per_gpu,
+        kv_per_gpu=res.kv_per_gpu,
     )
 
     with st.expander("Budget details"):
