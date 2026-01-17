@@ -18,6 +18,7 @@ try:
     from anatomy.normalize.adapters import normalize_config
     from app.ui.tables import spec_to_rows, show_table
     from app.ui.charts import kv_cache_panel
+    from anatomy.visualize.graphviz import build_architecture_diagram, DiagramOptions
 except Exception as e:
     st.error("Backend import failed ❌")
     st.exception(e)
@@ -141,6 +142,12 @@ with col2:
 
 st.subheader("Model Anatomy")
 show_table(spec_to_rows(spec))
+
+st.subheader('Architecture Diagram')
+expanded = st.checkbox('Show expanded Transformer block internals', value=False)
+g = build_architecture_diagram(spec, DiagramOptions(expanded=expanded))
+st.graphviz_chart(g)
+
 
 if spec.warnings:
     st.warning("Warnings")
