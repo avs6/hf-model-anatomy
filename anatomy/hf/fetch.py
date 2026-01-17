@@ -2,10 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 from huggingface_hub import hf_hub_download, list_repo_files
-from huggingface_hub.utils import HfHubHTTPError
 
 
 CONFIG_FILES_PRIORITY = [
@@ -49,23 +48,24 @@ def fetch_minimal_files(
     try:
         files = list_files(repo_id, revision)
     except Exception as e:
-        raise RuntimeError(f"Could not access repo '{repo_id}' (rev='{revision}'). "
-                           f"It may be gated/private or the id is wrong. Details: {e}") from e
+        raise RuntimeError(
+            f"Could not access repo '{repo_id}' (rev='{revision}'). "
+            f"It may be gated/private or the id is wrong. Details: {e}"
+        ) from e
 
     files_set = set(files)
     files_present: Dict[str, bool] = {}
     local_paths: Dict[str, Path] = {}
 
     # Decide which config files to attempt
-    wanted = []
+    wanted: List[str] = []
     for f in CONFIG_FILES_PRIORITY:
         if f == "tokenizer.json" and not include_tokenizer_json:
             continue
         wanted.append(f)
 
-    # Add index files if present
-    for idx in INDEX_FILES_PRIORITY:
-        wanted.append(idx)
+    # Add index files (we'll only download if they exist)
+    wanted.extend(INDEX_FILES_PRIORITY)
 
     # Mark presence
     for f in wanted:
