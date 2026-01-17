@@ -31,8 +31,8 @@ class FetchResult:
     available_files: List[str]    # full file list from HF
 
 
-def list_files(repo_id: str, revision: str = "main") -> List[str]:
-    return list_repo_files(repo_id=repo_id, revision=revision, repo_type="model")
+def list_files(repo_id: str, revision: str = "main", token: Optional[str] = None) -> List[str]:
+    return list_repo_files(repo_id=repo_id, revision=revision, repo_type="model", token=token)
 
 
 def fetch_minimal_files(
@@ -40,13 +40,14 @@ def fetch_minimal_files(
     revision: str = "main",
     cache_dir: Optional[str] = None,
     include_tokenizer_json: bool = False,
+    token: Optional[str] = None,
 ) -> FetchResult:
     """
     Downloads only small JSON configs + index files (no weights).
     By default, skips tokenizer.json unless include_tokenizer_json=True.
     """
     try:
-        files = list_files(repo_id, revision)
+        files = list_files(repo_id, revision, token=token)
     except Exception as e:
         raise RuntimeError(
             f"Could not access repo '{repo_id}' (rev='{revision}'). "
@@ -81,6 +82,7 @@ def fetch_minimal_files(
             revision=revision,
             repo_type="model",
             cache_dir=cache_dir,
+            token=token
         )
         local_paths[f] = Path(p)
 

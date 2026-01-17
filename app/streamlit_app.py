@@ -9,8 +9,6 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 st.set_page_config(page_title="hf-model-anatomy", layout="wide")
-st.title("hf-model-anatomy 🧬")
-st.caption("Inspect Hugging Face model configs + sharding without downloading weights.")
 
 try:
     from anatomy.hf.repo import parse_model_input
@@ -22,12 +20,25 @@ try:
     from app.ui.charts import kv_cache_panel
     from app.ui.kv_plots import kv_budget_panel
     from app.ui.shards_ui import render_shards_panel
-    from app.ui.gpu_layout import gpu_budget_panel  # ✅ NEW: multi-GPU budget + schematic
+    from app.ui.gpu_layout import gpu_budget_panel
     from anatomy.visualize.graphviz import build_architecture_diagram, DiagramOptions
+
+    # Multi-token HF vault
+    from app.auth_store import list_hf_tokens, upsert_hf_token, delete_hf_token, rename_hf_token
+
+    # App auth
+    from app.auth import require_login, logout_button
 except Exception as e:
     st.error("Backend import failed ❌")
     st.exception(e)
     st.stop()
+
+# ---- App auth gate FIRST ----
+require_login()
+
+# ---- Main app header ----
+st.title("hf-model-anatomy 🧬")
+st.caption("Inspect Hugging Face model configs + sharding without downloading weights.")
 
 # ---- Session state keys ----
 DEFAULTS = {
@@ -47,7 +58,97 @@ def reset_loaded():
         st.session_state[k] = DEFAULTS[k]
 
 
+# ---- Sidebar: Auth + Tokens + Model inputs ----
 with st.sidebar:
+    logout_button()
+
+    st.header("Hugging Face Tokens")
+
+    user = st.session_state.get("auth_user")
+    tokens = list_hf_tokens(user) if user else []
+
+    # ---- Select token for analysis ----
+    token_options = ["(none)"] + [t["name"] for t in tokens]
+    st.session_state.setdefault("selected_hf_token_name", "(none)")
+
+    default_idx = 0
+    if st.session_state["selected_hf_token_name"] in token_options:
+        default_idx = token_options.index(st.session_state["selected_hf_token_name"])
+
+    selected_name = st.selectbox(
+        "Use token",
+        token_options,
+        index=default_idx,
+        key="hf_token_select",
+        help="Choose which token to use for gated/private model config reads.",
+    )
+    st.session_state["selected_hf_token_name"] = selected_name
+
+    selected_token_value = None
+    if selected_name != "(none)":
+        for t in tokens:
+            if t["name"] == selected_name:
+                selected_token_value = t["token"]
+                break
+
+    # ---- Manage tokens ----
+    with st.expander("Manage tokens"):
+        st.caption("Add tokens with a friendly name. Tokens are stored locally per user (SQLite).")
+
+        with st.form("add_token_form", clear_on_submit=True):
+            name = st.text_input("Token name", placeholder="hf-token1 / work / personal")
+            token_val = st.text_input("Token value", type="password", placeholder="hf_... or api_...")
+            save = st.form_submit_button("Save token")
+
+        if save:
+            try:
+                upsert_hf_token(user, name, token_val)
+                st.success(f"Saved token: {name}")
+                st.rerun()
+            except Exception as e:
+                st.error(str(e))
+
+        if tokens:
+            st.divider()
+            st.subheader("Existing tokens")
+
+            for t in tokens:
+                c1, c2, c3 = st.columns([2, 2, 1])
+                with c1:
+                    st.write(f"**{t['name']}**")
+                with c2:
+                    new_name = st.text_input(
+                        "Rename",
+                        value=t["name"],
+                        key=f"rename_{t['id']}",
+                        label_visibility="collapsed",
+                    )
+                with c3:
+                    del_clicked = st.button("Delete", key=f"del_{t['id']}", width="stretch")
+
+                c4, c5 = st.columns([1, 3])
+                with c4:
+                    if st.button("Apply rename", key=f"apply_rename_{t['id']}"):
+                        try:
+                            rename_hf_token(user, int(t["id"]), new_name)
+                            st.success("Renamed.")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(str(e))
+                with c5:
+                    st.caption("Token value is hidden; re-save to update it (same name).")
+
+                if del_clicked:
+                    delete_hf_token(user, int(t["id"]))
+                    if st.session_state.get("selected_hf_token_name") == t["name"]:
+                        st.session_state["selected_hf_token_name"] = "(none)"
+                    st.success("Deleted.")
+                    st.rerun()
+
+    # ✅ This is the only token used for fetch
+    hf_token = selected_token_value
+
+    st.divider()
     st.header("Model")
 
     user_input = st.text_input(
@@ -91,6 +192,7 @@ if analyze:
             revision=ref.revision,
             cache_dir=cache_dir or None,
             include_tokenizer_json=include_tokenizer_json,
+            token=hf_token,  # ✅ uses selected token (or None)
         )
 
         if "config.json" not in fr.local_paths:
@@ -125,7 +227,7 @@ if not st.session_state.spec:
     st.info("Enter a Hugging Face model URL or repo id, then click **Analyze**.")
     st.stop()
 
-# ---- Render from session_state (widgets can rerun freely) ----
+# ---- Render from session_state ----
 fr = st.session_state.fetch_result
 cfg = st.session_state.cfg
 spec = st.session_state.spec
@@ -162,7 +264,6 @@ if spec.warnings:
 
 st.divider()
 
-# ---- Shared KV inputs (used by KV panel, plots, and GPU budget panel) ----
 st.subheader("KV Cache (static, no weights)")
 
 kv_c1, kv_c2, kv_c3 = st.columns(3)
@@ -173,13 +274,9 @@ with kv_c2:
 with kv_c3:
     kv_dtype = st.selectbox("KV dtype", ["bf16", "fp16", "fp32", "int8"], index=0, key="kv_dtype_shared")
 
-# Existing panel (kept; may show redundant widgets depending on your implementation)
 kv_cache_panel(spec)
-
-# New plots + budget fit panel (context-length vs memory)
 kv_budget_panel(spec, batch_size=int(kv_batch), seq_len=int(kv_seq), dtype=str(kv_dtype))
 
-# ---- Weights bytes (from index metadata) for GPU budget panel ----
 weights_bytes_total = 0
 try:
     if "model.safetensors.index.json" in fr.local_paths:
@@ -193,7 +290,6 @@ except Exception:
 
 st.divider()
 
-# ---- Multi-GPU placement/budget + physical schematic ----
 gpu_budget_panel(
     spec,
     weights_bytes_total=weights_bytes_total,
