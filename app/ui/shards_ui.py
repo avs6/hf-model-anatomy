@@ -6,7 +6,7 @@ from app.ui.tables import show_table
 from anatomy.parse.index import load_weight_index
 from anatomy.analyze.shards import shard_summaries, tensor_search, layer_distribution_rows
 
-from anatomy.hf.safetensors_remote import fetch_safetensors_header
+from anatomy.hf.safetensors_remote import fetch_safetensors_header_cached
 from anatomy.analyze.merged_inventory import (
     summarize_file,
     merged_weight_map,
@@ -15,9 +15,10 @@ from anatomy.analyze.merged_inventory import (
 
 
 @st.cache_data(show_spinner=False)
-def _cached_fetch_header(repo_id: str, revision: str, filename: str):
-    # Cached per (repo_id, revision, filename)
-    return fetch_safetensors_header(repo_id, filename, revision=revision)
+def _cached_fetch_header(repo_id: str, revision: str, filename: str, cache_dir: str | None):
+    # Streamlit memoization + disk cache (etag-aware)
+    header, dbg = fetch_safetensors_header_cached(repo_id, filename, revision=revision, cache_dir=cache_dir)
+    return header, dbg
 
 
 def render_shards_panel(repo_id: str, revision: str, local_paths: dict, available_files: list[str]):
@@ -74,7 +75,7 @@ def render_shards_panel(repo_id: str, revision: str, local_paths: dict, availabl
         choice = st.selectbox("Choose a safetensors file (header only)", safetensors_files, index=0)
         if st.button("Inspect header", type="primary"):
             with st.spinner("Fetching header (minimal bytes)…"):
-                h = _cached_fetch_header(repo_id, revision, choice)
+                h, dbg = _cached_fetch_header(repo_id, revision, choice, st.session_state.get('cache_dir') or None)
 
             inv = summarize_file(choice, h)
             c1, c2 = st.columns(2)
@@ -94,9 +95,12 @@ def render_shards_panel(repo_id: str, revision: str, local_paths: dict, availabl
     st.caption("This will Range-read each file header and merge into a pseudo-index: tensor → file.")
     if st.button("Scan all headers", type="primary"):
         headers = {}
+        dbg_rows = []
         with st.spinner(f"Fetching {len(safetensors_files)} headers (minimal bytes)…"):
             for f in safetensors_files:
-                headers[f] = _cached_fetch_header(repo_id, revision, f)
+                h, dbg = _cached_fetch_header(repo_id, revision, f, st.session_state.get('cache_dir') or None)
+                headers[f] = h
+                dbg_rows.append({"file": f, "cache": dbg.get("cache"), "bytes_downloaded": dbg.get("bytes_downloaded"), "etag": dbg.get("etag")})
 
         # Per-file summary
         inv_rows = []
@@ -108,6 +112,9 @@ def render_shards_panel(repo_id: str, revision: str, local_paths: dict, availabl
                 "payload_bytes_from_offsets": inv.payload_bytes_from_offsets,
             })
         inv_rows.sort(key=lambda r: (-int(r["tensor_count"]), r["file"]))
+        st.markdown("#### Cache/debug (header fetch)")
+        show_table(dbg_rows)
+
         st.markdown("#### Per-file summary")
         show_table(inv_rows)
 
