@@ -10,33 +10,31 @@ from anatomy.normalize.canonical import CanonicalModelSpec
 from app.ui.hgx_diagram import render_physical_layout
 
 
-def _draw_gpu_bars(
-    gpus: int,
+def _draw_gpu_bars_avg(
+    active_gpus: int,
     vram_gib: float,
     reserve_gib: float,
-    weights_gib: float,
-    kv_gib: float,
+    weights_gib_avg: float,
+    kv_gib_avg: float,
 ):
     fig = plt.figure()
     ax = plt.gca()
 
-    xs = list(range(gpus))
-    bottoms = [0.0] * gpus
+    xs = list(range(active_gpus))
+    bottoms = [0.0] * active_gpus
 
-    ax.bar(xs, [reserve_gib] * gpus, bottom=bottoms, label="Reserve")
+    ax.bar(xs, [reserve_gib] * active_gpus, bottom=bottoms, label="Reserve")
     bottoms = [b + reserve_gib for b in bottoms]
 
-    ax.bar(xs, [weights_gib] * gpus, bottom=bottoms, label="Weights")
-    bottoms = [b + weights_gib for b in bottoms]
+    ax.bar(xs, [weights_gib_avg] * active_gpus, bottom=bottoms, label="Weights (avg)")
+    bottoms = [b + weights_gib_avg for b in bottoms]
 
-    ax.bar(xs, [kv_gib] * gpus, bottom=bottoms, label="KV cache")
+    ax.bar(xs, [kv_gib_avg] * active_gpus, bottom=bottoms, label="KV (avg)")
 
     ax.set_xticks(xs, [f"GPU{i}" for i in xs])
     ax.set_ylabel("GiB")
-    ax.set_title("Per-GPU VRAM breakdown")
-    ax.set_ylim(0, max(vram_gib, reserve_gib + weights_gib + kv_gib) * 1.05)
+    ax.set_title("Per-GPU VRAM breakdown (average of active GPUs)")
     ax.legend()
-
     st.pyplot(fig, clear_figure=True)
 
 
@@ -46,14 +44,16 @@ def gpu_budget_panel(
     batch_size: int,
     seq_len: int,
     kv_dtype: str,
-):
-    st.subheader("Multi-GPU placement · KV & weights budget")
+) -> None:
+    """
+    Multi-GPU budget panel with TP + PP stages.
+    - PP splits layers (and KV) across stages.
+    - TP shards within a stage.
+    - KV/weights can be replicated or TP-sharded.
+    """
+    st.subheader("Multi-GPU placement · TP/PP · KV & weights budget")
 
-    # -----------------------------
-    # Hardware + topology controls
-    # -----------------------------
-    c1, c2, c3, c4 = st.columns(4)
-
+    c1, c2, c3, c4, c5 = st.columns(5)
     with c1:
         gpu_name = st.selectbox(
             "GPU profile",
@@ -61,15 +61,8 @@ def gpu_budget_panel(
             index=0,
             key="gpu_profile",
         )
-
     with c2:
-        gpus = st.number_input(
-            "GPU count",
-            min_value=1,
-            value=4,
-            step=1,
-            key="gpu_count",
-        )
+        gpus = st.number_input("GPU count", min_value=1, value=8, step=1, key="gpu_count")
 
     with c3:
         tp_default = st.session_state.get("tp_recommended", min(4, int(gpus)))
@@ -80,32 +73,50 @@ def gpu_budget_panel(
             step=1,
             key="tp_input",
         )
-        if tp > gpus:
-            tp = gpus
 
     with c4:
-        reserve_pct = (
-            st.slider(
-                "VRAM reserve %",
-                min_value=0,
-                max_value=50,
-                value=15,
-                step=5,
-                key="vram_reserve_pct",
-            )
-            / 100.0
+        # default PP to fill GPUs: pp ~= gpus/tp, clamped
+        pp_default = st.session_state.get(
+            "pp_recommended",
+            max(1, int(gpus) // max(1, int(tp))),
+        )
+        pp = st.number_input(
+            "Pipeline parallel (PP)",
+            min_value=1,
+            value=int(pp_default),
+            step=1,
+            key="pp_input",
+        )
+
+    with c5:
+        reserve_pct = st.slider(
+            "VRAM reserve %",
+            min_value=0,
+            max_value=50,
+            value=15,
+            step=5,
+            key="reserve_pct",
+        ) / 100.0
+
+    # Normalize obvious bad combos (keep UX simple)
+    if int(tp) > int(gpus):
+        tp = int(gpus)
+    if int(pp) > int(gpus):
+        pp = int(gpus)
+
+    required = int(tp) * int(pp)
+    if required > int(gpus):
+        st.warning(
+            f"TP×PP={required} requires {required} GPUs, but GPU count={gpus}. "
+            f"Lower TP or PP (or increase GPU count). Extra math still runs but placement is incomplete."
         )
 
     st.caption(
-        "Weights are typically TP-sharded. KV cache may be replicated (worst-case) "
-        "or TP-sharded (best-case, engine-aware)."
+        "Assumptions (DP=1): PP splits layers across stages; TP shards within a stage. "
+        "KV cache can be replicated (worst-case) or TP-sharded (best-case, engine-aware)."
     )
 
-    # -----------------------------
-    # Placement assumptions
-    # -----------------------------
     m1, m2 = st.columns(2)
-
     with m1:
         weights_mode_label = st.selectbox(
             "Weights placement",
@@ -126,16 +137,17 @@ def gpu_budget_panel(
 
     prof = GPU_PROFILES[gpu_name]
 
-    # -----------------------------
-    # Recommend TP button
-    # -----------------------------
-    if st.button("Recommend TP to fit", width="stretch", key="recommend_tp"):
+    # ---- Recommend TP (PP fixed) ----
+    if st.button("Recommend TP to fit (PP fixed)", width="stretch", key="recommend_tp"):
         best_tp = None
         for t in range(1, int(gpus) + 1):
+            if t * int(pp) > int(gpus):
+                continue
             r = compute_budget(
                 spec=spec,
                 gpus=int(gpus),
                 tp=t,
+                pp=int(pp),
                 vram_gib=float(prof.vram_gib),
                 reserve_pct=float(reserve_pct),
                 batch_size=int(batch_size),
@@ -145,24 +157,23 @@ def gpu_budget_panel(
                 weights_mode=weights_mode,  # type: ignore
                 kv_mode=kv_mode,            # type: ignore
             )
-            if r.fits:
+            if r.fits_all:
                 best_tp = t
                 break
 
         if best_tp is not None:
-            st.success(f"Recommended TP: **{best_tp}**")
+            st.success(f"Recommended TP: **{best_tp}** (PP fixed at {int(pp)})")
             st.session_state["tp_recommended"] = best_tp
             st.rerun()
         else:
-            st.error("No TP value up to GPU count fits under current assumptions.")
+            st.error("No TP value fits under current assumptions (PP fixed).")
 
-    # -----------------------------
-    # Final budget computation
-    # -----------------------------
+    # ---- Compute budget ----
     res = compute_budget(
         spec=spec,
         gpus=int(gpus),
         tp=int(tp),
+        pp=int(pp),
         vram_gib=float(prof.vram_gib),
         reserve_pct=float(reserve_pct),
         batch_size=int(batch_size),
@@ -173,62 +184,80 @@ def gpu_budget_panel(
         kv_mode=kv_mode,            # type: ignore
     )
 
-    # -----------------------------
-    # Metrics
-    # -----------------------------
-    a, b, c, d = st.columns(4)
+    active = [i for i, s in enumerate(res.stage_of_gpu) if s is not None]
+    active_n = max(1, len(active))
+
+    w_avg = int(sum(res.weights_per_gpu[i] for i in active) / active_n) if active else 0
+    k_avg = int(sum(res.kv_per_gpu[i] for i in active) / active_n) if active else 0
+    headroom_min = min(res.headroom_per_gpu[i] for i in active) if active else 0
+
+    a, b, c, d, e = st.columns(5)
     a.metric("VRAM / GPU", f"{prof.vram_gib:.0f} GiB")
     b.metric("Usable / GPU", f"{bytes_to_gib(res.usable_bytes):.2f} GiB")
-    c.metric("Fits?", "YES" if res.fits else "NO")
-    d.metric("Headroom / GPU", f"{bytes_to_gib(res.headroom_per_gpu):.2f} GiB")
+    c.metric("Fits (all active)?", "YES" if res.fits_all else "NO")
+    d.metric("Weights avg / GPU", format_bytes(w_avg))
+    e.metric("KV avg / GPU", format_bytes(k_avg))
 
     st.write(
-        f"**Weights / GPU:** {format_bytes(res.weights_per_gpu)}  •  "
-        f"**KV / GPU:** {format_bytes(res.kv_per_gpu)}  •  "
+        f"**Tightest headroom (active GPU):** {format_bytes(headroom_min)}  •  "
         f"**Reserve / GPU:** {format_bytes(res.reserve_bytes)}"
     )
 
     if res.max_seq_under_budget is not None:
-        st.info(f"Max context under VRAM budget: **{res.max_seq_under_budget:,} tokens**")
+        st.info(f"Max context under VRAM budget (tightest active GPU): **{res.max_seq_under_budget:,} tokens**")
 
     if res.notes:
         st.caption(res.notes)
 
-    # -----------------------------
-    # Visuals
-    # -----------------------------
-    _draw_gpu_bars(
-        gpus=int(gpus),
+    _draw_gpu_bars_avg(
+        active_gpus=active_n,
         vram_gib=float(prof.vram_gib),
         reserve_gib=bytes_to_gib(res.reserve_bytes),
-        weights_gib=bytes_to_gib(res.weights_per_gpu),
-        kv_gib=bytes_to_gib(res.kv_per_gpu),
+        weights_gib_avg=bytes_to_gib(w_avg),
+        kv_gib_avg=bytes_to_gib(k_avg),
     )
 
-    st.markdown("#### Physical layout (HGX-style schematic)")
+    st.markdown("#### Physical layout (PP stages + per-GPU allocations)")
     render_physical_layout(
+        title=f"TP={res.tp} · PP={res.pp} · Weights={res.weights_mode} · KV={res.kv_mode}",
         gpu_profile_name=prof.name,
-        gpus=int(gpus),
+        gpus=res.gpus,
         vram_bytes=res.vram_bytes,
+        stage_of_gpu=res.stage_of_gpu,
         reserve_bytes=res.reserve_bytes,
         weights_per_gpu=res.weights_per_gpu,
         kv_per_gpu=res.kv_per_gpu,
     )
 
-    with st.expander("Budget details"):
+    with st.expander("Per-GPU table"):
+        rows = []
+        for i in range(res.gpus):
+            rows.append(
+                {
+                    "gpu": f"GPU{i}",
+                    "stage": res.stage_of_gpu[i] if res.stage_of_gpu[i] is not None else "IDLE",
+                    "weights": format_bytes(res.weights_per_gpu[i]),
+                    "kv": format_bytes(res.kv_per_gpu[i]),
+                    "total": format_bytes(res.total_per_gpu[i]),
+                    "headroom": format_bytes(res.headroom_per_gpu[i]) if res.stage_of_gpu[i] is not None else "—",
+                }
+            )
+        st.dataframe(rows, width="stretch")
+
+    with st.expander("Budget details (raw)"):
         st.json(
             {
                 "gpu_profile": prof.name,
                 "gpus": res.gpus,
                 "tp": res.tp,
+                "pp": res.pp,
                 "weights_mode": res.weights_mode,
                 "kv_mode": res.kv_mode,
                 "weights_bytes_total": res.weights_bytes_total,
                 "kv_bytes_total": res.kv_bytes_total,
-                "weights_per_gpu": res.weights_per_gpu,
-                "kv_per_gpu": res.kv_per_gpu,
                 "reserve_bytes": res.reserve_bytes,
                 "usable_bytes": res.usable_bytes,
-                "headroom_per_gpu": res.headroom_per_gpu,
+                "fits_all": res.fits_all,
+                "max_seq_under_budget": res.max_seq_under_budget,
             }
         )
