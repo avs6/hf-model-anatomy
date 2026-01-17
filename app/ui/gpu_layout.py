@@ -137,6 +137,71 @@ def gpu_budget_panel(
 
     prof = GPU_PROFILES[gpu_name]
 
+    # ---- Recommend TP×PP (grid search) ----
+    st.markdown("##### Auto-tune TP×PP")
+    g1, g2 = st.columns([2, 1])
+    with g1:
+        goal = st.selectbox(
+            "Optimization goal",
+            ["Max context", "Max headroom", "Min GPUs required"],
+            index=0,
+            key="tp_pp_goal",
+        )
+    with g2:
+        run_search = st.button("Search TP×PP", width="stretch", key="search_tp_pp")
+
+    if run_search:
+        best = None
+        # Search sensible ranges: TP=1..gpus, PP=1..gpus, but only combos with tp*pp<=gpus
+        for pp_cand in range(1, int(gpus) + 1):
+            for tp_cand in range(1, int(gpus) + 1):
+                if tp_cand * pp_cand > int(gpus):
+                    continue
+                r = compute_budget(
+                    spec=spec,
+                    gpus=int(gpus),
+                    tp=tp_cand,
+                    pp=pp_cand,
+                    vram_gib=float(prof.vram_gib),
+                    reserve_pct=float(reserve_pct),
+                    batch_size=int(batch_size),
+                    seq_len=int(seq_len),
+                    kv_dtype=str(kv_dtype),
+                    weights_bytes_total=int(weights_bytes_total),
+                    weights_mode=weights_mode,  # type: ignore
+                    kv_mode=kv_mode,            # type: ignore
+                )
+                if not r.fits_all:
+                    continue
+
+                active = [i for i, s in enumerate(r.stage_of_gpu) if s is not None]
+                if not active:
+                    continue
+                min_headroom = min(r.headroom_per_gpu[i] for i in active)
+                max_ctx = r.max_seq_under_budget if r.max_seq_under_budget is not None else 0
+                used_gpus = tp_cand * pp_cand
+
+                if goal == "Max context":
+                    score = (max_ctx, min_headroom, -used_gpus)
+                elif goal == "Max headroom":
+                    score = (min_headroom, max_ctx, -used_gpus)
+                else:  # Min GPUs required
+                    score = (-used_gpus, max_ctx, min_headroom)
+
+                if best is None or score > best["score"]:
+                    best = {"tp": tp_cand, "pp": pp_cand, "score": score, "used": used_gpus, "ctx": max_ctx, "head": min_headroom}
+
+        if best is None:
+            st.error("No TP×PP combo (with tp*pp<=GPU count) fits under current assumptions.")
+        else:
+            st.success(
+                f"Best TP×PP: **TP={best['tp']}**, **PP={best['pp']}**  "
+                f"(uses {best['used']} GPUs) · max ctx ≈ {best['ctx']:,} · min headroom ≈ {bytes_to_gib(best['head']):.2f} GiB"
+            )
+            st.session_state["tp_recommended"] = best["tp"]
+            st.session_state["pp_recommended"] = best["pp"]
+            st.rerun()
+
     # ---- Recommend TP (PP fixed) ----
     if st.button("Recommend TP to fit (PP fixed)", width="stretch", key="recommend_tp"):
         best_tp = None
@@ -235,7 +300,7 @@ def gpu_budget_panel(
             rows.append(
                 {
                     "gpu": f"GPU{i}",
-                    "stage": res.stage_of_gpu[i] if res.stage_of_gpu[i] is not None else "IDLE",
+                    "stage": f"S{res.stage_of_gpu[i]}" if res.stage_of_gpu[i] is not None else "IDLE",
                     "weights": format_bytes(res.weights_per_gpu[i]),
                     "kv": format_bytes(res.kv_per_gpu[i]),
                     "total": format_bytes(res.total_per_gpu[i]),
