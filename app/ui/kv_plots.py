@@ -5,6 +5,7 @@ from typing import List, Optional
 
 import matplotlib.pyplot as plt
 import streamlit as st
+import plotly.graph_objects as go 
 
 from anatomy.analyze.kv_cache import estimate_kv_cache, format_bytes
 from anatomy.normalize.canonical import CanonicalModelSpec
@@ -208,6 +209,119 @@ def _max_seq_under_budget_bytes(*, bytes_per_token: int, budget_bytes: int) -> i
     if budget_bytes <= 0 or bytes_per_token <= 0:
         return 0
     return max(0, int(budget_bytes // bytes_per_token))
+
+
+def _infer_attention_type(spec: CanonicalModelSpec) -> str:
+    """
+    Infer attention type from heads_q and heads_kv.
+    - MHA: heads_kv == heads_q
+    - MQA: heads_kv == 1 (and heads_q > 1)
+    - GQA: 1 < heads_kv < heads_q
+    """
+    hq = getattr(spec, "heads_q", None)
+    hkv = getattr(spec, "heads_kv", None)
+
+    try:
+        hq = int(hq) if hq is not None else None
+        hkv = int(hkv) if hkv is not None else None
+    except Exception:
+        return "Unknown"
+
+    if not hq or not hkv:
+        return "Unknown"
+    if hkv == hq:
+        return "MHA"
+    if hkv == 1 and hq > 1:
+        return "MQA"
+    if 1 < hkv < hq:
+        return "GQA"
+    return "Unknown"
+
+
+def _render_head_sharing_plotly(
+    *,
+    heads_q: int,
+    heads_kv: int,
+    mode: str,
+) -> None:
+    """
+    Plotly Sankey:
+      - Left: Q heads (count = heads_q)
+      - Right: KV heads/groups (count depends on mode)
+    Edges show which Q heads share a KV head/group.
+
+    For clarity we model "KV" as a single node type (represents shared K/V projections).
+    """
+    heads_q = max(1, int(heads_q))
+    heads_kv = max(1, int(heads_kv))
+    mode = (mode or "").upper().strip()
+
+    # Decide how many KV nodes to display by mode
+    if mode == "MHA":
+        kv_nodes = heads_q
+    elif mode == "MQA":
+        kv_nodes = 1
+    elif mode == "GQA":
+        kv_nodes = min(heads_kv, heads_q)
+    else:
+        kv_nodes = min(heads_kv, heads_q)
+
+    q_labels = [f"Q{q}" for q in range(heads_q)]
+    kv_labels = [f"KV{g}" for g in range(kv_nodes)]
+    labels = q_labels + kv_labels
+
+    # Build edges Q -> KV group
+    sources = []
+    targets = []
+    values = []
+
+    # Mapping:
+    # - MHA: q -> same index kv
+    # - MQA: all q -> kv0
+    # - GQA: group = floor(q * kv_nodes / heads_q)
+    for q in range(heads_q):
+        if mode == "MHA":
+            g = q  # 1:1
+        elif mode == "MQA":
+            g = 0  # all share
+        else:
+            g = int((q * kv_nodes) // heads_q)  # evenly distribute groups
+
+        sources.append(q)
+        targets.append(heads_q + g)
+        values.append(1)
+
+    fig = go.Figure(
+        data=[
+            go.Sankey(
+                arrangement="snap",
+                node=dict(
+                    pad=18,
+                    thickness=18,
+                    label=labels,
+                ),
+                link=dict(
+                    source=sources,
+                    target=targets,
+                    value=values,
+                ),
+            )
+        ]
+    )
+
+    fig.update_layout(
+        margin=dict(l=10, r=10, t=30, b=10),
+        height=420,
+        title_text=f"Head sharing ({mode}) — Q heads → KV groups",
+        font=dict(size=12),
+    )
+
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.caption(
+        "Edges show which query heads share the same KV projection group. "
+        "This is about KV head sharing (MQA/GQA), not token-to-token attention weights."
+    )
 
 
 def kv_cache_plots_panel(

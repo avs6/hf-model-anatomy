@@ -59,6 +59,7 @@ try:
     from app.ui.charts import kv_cache_panel
     from app.ui.kv_plots import kv_cache_plots_panel  # plots panel
     from app.ui.attention_math import render_attention_math_panel
+    from app.ui.attention_intuition import attention_intuition_panel, infer_attention_type, _render_head_sharing_plotly
     from app.ui.shards_ui import render_shards_panel
     from app.ui.gpu_layout import gpu_budget_panel
     from app.ui.export import export_panel
@@ -419,8 +420,8 @@ spec = st.session_state.spec
 
 st.success(f"Loaded: {spec.repo_id} @ {spec.revision}")
 
-tab_home, tab_kv, tab_gpu, tab_shards, tab_export = st.tabs(
-    ["Home", "KV Cache", "GPU", "Shards", "Export"]
+tab_home, tab_kv, tab_gpu, tab_shards, tab_report, tab_export = st.tabs(
+    ["Home", "KV Cache", "GPU", "Shards", "Report", "Export"]
 )
 
 with tab_home:
@@ -470,68 +471,71 @@ with tab_kv:
         dtype=str(kv_dtype),
         compare_pure_transformer=bool(compare_pure),
     )
+    
+    st.divider()
+    # ----------------------------------------
+    # Option A: Attention intuition (Plotly)
+    # ----------------------------------------
+    with st.expander("Attention intuition (visual)", expanded=False):
+        # Pull heads from normalized spec
+        hq = int(getattr(spec, "heads_q", 0) or 0)
+        hkv = int(getattr(spec, "heads_kv", 0) or 0)
 
-    # -----------------------------
-    # Phase 2.2: Attention intuition (static / explanatory)
-    # -----------------------------
-    with st.expander("Attention intuition: MHA vs GQA vs MQA (Phase 2.2)", expanded=False):
-        # Pull values safely
-        n_layers = int(getattr(spec, "n_layers", 0) or 0)
-        heads_q = int(getattr(spec, "heads_q", 0) or 0)
-        heads_kv = int(getattr(spec, "heads_kv", 0) or 0) or heads_q
-        head_dim = int(getattr(spec, "head_dim", 0) or 0)
+        if hq <= 0:
+            st.info("Not enough info to visualize head sharing (need heads_q).")
+            st.stop()
 
-        # Derive attention type using the same logic as normalize/adapters.py
-        attn_type = "unknown"
-        if heads_q > 0 and heads_kv > 0:
-            if heads_kv == heads_q:
-                attn_type = "MHA"
-            elif heads_kv == 1:
-                attn_type = "MQA"
-            elif 1 < heads_kv < heads_q:
-                attn_type = "GQA"
-
-        st.markdown("##### What attention type is this model using?")
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Attention type", attn_type)
-        c2.metric("Q heads", heads_q if heads_q else "—")
-        c3.metric("KV heads", heads_kv if heads_kv else "—")
-        c4.metric("Head dim", head_dim if head_dim else "—")
-
-        st.markdown(
-            """
-            **Key idea:** KV cache size is dominated by how many **KV heads** you store.
-
-            - **MHA**: `kv_heads == q_heads` → highest KV memory, best “independent head” capacity.
-            - **GQA**: `1 < kv_heads < q_heads` → KV memory drops by ~`q_heads / kv_heads`.
-            - **MQA**: `kv_heads == 1` → minimal KV memory, most sharing.
-            """
-        )
-
-        st.markdown("##### Tensor shapes (per layer)")
-        if heads_q and heads_kv and head_dim:
-            st.code(
-                f"""
-            Q: [batch, {heads_q}, seq, {head_dim}]
-            K: [batch, {heads_kv}, seq, {head_dim}]
-            V: [batch, {heads_kv}, seq, {head_dim}]
-            """,
-                language="text",
-            )
+        # Infer attention type from (hq, hkv)
+        if hkv <= 0 or hkv == hq:
+            inferred = "MHA"
+        elif hkv == 1:
+            inferred = "MQA"
+        elif 1 < hkv < hq:
+            inferred = "GQA"
         else:
-            st.caption("Not enough config fields to render concrete shapes (need heads + head_dim).")
+            inferred = "unknown"
 
-        st.markdown("##### Why KV memory changes")
         st.markdown(
-            """
-            Per layer KV bytes (dense cache) is approximately:
-
-            `bytes_per_layer ≈ 2 × batch × kv_heads × seq × head_dim × dtype_bytes`
-
-            So if you go from **MHA → GQA**, KV drops roughly in proportion to the KV head reduction.
-            """
+            f"**Detected attention type:** `{inferred}`  \n"
+            f"**heads_q:** `{hq}`  \n"
+            f"**heads_kv:** `{hkv if hkv > 0 else '—'}`"
         )
 
+        mode = st.selectbox(
+            "Visualize as",
+            ["Auto (from model)", "MHA", "GQA", "MQA"],
+            index=0,
+            key="attn_viz_mode",
+            help="Changes visualization only (does not change the model).",
+        )
+
+        if mode.startswith("Auto"):
+            mode_to_draw = inferred if inferred != "unknown" else "GQA"
+        else:
+            mode_to_draw = mode
+
+        # Convert mode → kv heads used for visualization
+        if mode_to_draw == "MHA":
+            heads_kv_for_viz = hq
+        elif mode_to_draw == "MQA":
+            heads_kv_for_viz = 1
+        else:  # GQA
+            heads_kv_for_viz = hkv if (hkv and hkv > 0) else max(1, hq // 4)
+
+        _render_head_sharing_plotly(
+            heads_q=hq,
+            heads_kv=int(heads_kv_for_viz),
+            title=f"{mode_to_draw}: Q heads → KV heads mapping",
+        )
+
+        st.markdown(
+            "**What this means:**\n"
+            "- **MHA**: each Q head has its own KV head (no sharing).\n"
+            "- **GQA**: multiple Q heads share a smaller set of KV heads/groups.\n"
+            "- **MQA**: all Q heads share a single KV head/group.\n"
+            "\n"
+            "**TODO (later):** runtime probe to confirm attention kernels / impl (FlashAttn, MLA, etc.)."
+        )
 
 
 with tab_gpu:
@@ -555,6 +559,7 @@ with tab_gpu:
         seq_len=int(st.session_state.get("kv_seq_shared", 2048)),
         kv_dtype=str(st.session_state.get("kv_dtype_shared", "bf16")),
     )
+
 
 with tab_shards:
     # shards panel expects mapping-like local_paths and available_files
