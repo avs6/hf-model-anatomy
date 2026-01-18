@@ -112,7 +112,6 @@ st.session_state.setdefault("queued_model_input", None)
 st.session_state.setdefault("queued_revision_override", None)
 st.session_state.setdefault("auto_analyze", False)
 st.session_state.setdefault("show_export_dialog", False)
-# NEW: Default state for expanders
 st.session_state.setdefault("panels_expanded", False)
 
 def _reset_loaded():
@@ -164,7 +163,6 @@ with st.sidebar:
     st.divider()
     if st.button("📤 Export Report", width="stretch"): st.session_state["show_export_dialog"] = True
 
-    # NEW: Expand All Toggle
     def toggle_expansion():
         st.session_state["panels_expanded"] = not st.session_state["panels_expanded"]
     
@@ -291,6 +289,50 @@ def _get_architecture_figure(spec, expanded=False):
     )
     return fig
 
+# --- Helper: Head Sharing Plot (For Export) ---
+def _get_head_sharing_fig(spec):
+    hq = int(getattr(spec, "heads_q", 0) or 0)
+    hkv = int(getattr(spec, "heads_kv", 0) or 0)
+    if hq <= 0: return None
+    
+    if hkv <= 0 or hkv == hq: mode="MHA"; hkv=hq
+    elif hkv == 1: mode="MQA"
+    else: mode="GQA"
+    
+    label_q = [f"Q{i}" for i in range(hq)]
+    label_kv = [f"KV{j}" for j in range(hkv)]
+    all_labels = label_q + label_kv
+    color_q = ["#60a5fa"] * hq
+    color_kv = ["#fcd34d"] * hkv
+    
+    sources, targets, values = [], [], []
+    group_size = hq // hkv if hkv > 0 else 1
+    for i in range(hq):
+        kv_idx = min(i // group_size, hkv - 1)
+        sources.append(i)
+        targets.append(hq + kv_idx)
+        values.append(1)
+
+    fig = go.Figure(data=[go.Sankey(
+        node=dict(pad=15, thickness=20, line=dict(color="black", width=0.5), label=all_labels, color=color_q + color_kv),
+        link=dict(source=sources, target=targets, value=values, color="rgba(148, 163, 184, 0.4)")
+    )])
+    fig.update_layout(title=f"Head Mapping ({mode})", template="plotly_white", font=dict(color="black"), height=400)
+    return fig
+
+# --- Helper: Layer Stack Plot (For Export) ---
+def _get_layer_stack_fig(spec):
+    hidden = getattr(spec, "hidden_size", 0)
+    interim = getattr(spec, "intermediate_size", 0) or (hidden * 4)
+    attn_p = 4 * hidden * hidden
+    mlp_p = 3 * hidden * interim
+    
+    fig = go.Figure()
+    fig.add_trace(go.Bar(name="Attention", x=["Layer Memory"], y=[attn_p], marker_color="#fbbf24"))
+    fig.add_trace(go.Bar(name="MLP", x=["Layer Memory"], y=[mlp_p], marker_color="#f87171"))
+    fig.update_layout(barmode='stack', title="Params per Layer Block", template="plotly_white", font=dict(color="black"), height=300)
+    return fig
+
 # --- Main Tabs ---
 t_home, t_kv, t_gpu, t_shards = st.tabs(["Home", "KV Cache", "GPU", "Shards"])
 
@@ -301,39 +343,28 @@ with t_home:
     exp = st.checkbox("Show expanded internals", value=False)
     st.plotly_chart(_get_architecture_figure(spec, exp), use_container_width=True)
     
-    # NEW: Connected to session state for expand all
     with st.expander("Raw hints", expanded=st.session_state["panels_expanded"]):
         st.json(spec.raw_hints)
 
-    # NEW: Connected to session state for expand all
     with st.expander("Full config.json", expanded=st.session_state["panels_expanded"]):
         st.json(cfg)
 
 with t_kv:
-    # 1. Inputs Row
     c1, c2, c3, c4 = st.columns(4)
     with c1: b = st.number_input("Batch", 1, value=int(st.session_state.kv_batch_shared), key="kv_batch_shared")
     with c2: s = st.number_input("Seq", 128, value=int(st.session_state.kv_seq_shared), step=128, key="kv_seq_shared")
     with c3: d = st.selectbox("Dtype", ["bf16","fp16","fp32","int8"], index=0, key="kv_dtype_shared")
     with c4: 
-        # Restored "Compare Pure Transformer"
         comp = st.checkbox("Compare Pure TF", value=bool(st.session_state.kv_compare_pure), key="kv_compare_pure")
     st.divider()
-    # 2. Main Estimate Panel
     kv_cache_panel(spec, batch_size=b, seq_len=s, dtype=d)
-    # 3. Sweep Plots
     st.divider()
     kv_cache_plots_panel(spec, batch_size=b, seq_len=s, dtype=d, compare_pure_transformer=comp)
-    
     st.divider()
     kv_vs_gpu_overlay_panel(spec, batch_size=b, dtype=d)
     
-    # NEW: Connected to session state for expand all
     with st.expander("Attention + Shapes Studio", expanded=st.session_state["panels_expanded"]):
-        # 4. Attention Studio (Tensors/Shapes)
         render_attention_studio(spec, batch_size=b, seq_len=s, dtype=d)
-        # 5. Attention Intuition (Restored full interactive panel)
-        # This brings back "Visualize as" (MHA/GQA/MQA) and metrics
         st.divider()
         attention_intuition_panel(spec)
         st.divider()
@@ -355,7 +386,7 @@ with t_shards:
 if st.session_state.get("show_export_dialog"):
     @show_dialog("Export Report", width="large")
     def show_export_modal():
-        # 1. Architecture (Re-gen with High Contrast + Arrows)
+        # 1. Architecture
         fig_arch = _get_architecture_figure(spec, expanded=False)
         
         # 2. KV Sweep
@@ -364,22 +395,47 @@ if st.session_state.get("show_export_dialog"):
         fig_kv = go.Figure(go.Scatter(x=seqs, y=y_vals, mode='lines+markers', name='KV Size'))
         fig_kv.update_layout(title="KV Growth (GiB)", template="plotly_white", font=dict(color="black"), height=300)
         
-        # 3. GPU Topology
+        # 3. GPU Topology (Fixed: Grid Layout with Squares)
         fig_gpu = go.Figure()
         for i in range(8):
-            fig_gpu.add_trace(go.Scatter(x=[i%4], y=[-(i//4)], mode='markers+text', marker=dict(size=40, color='#34d399'), text=[f"GPU{i}"], textfont=dict(color='black')))
-        fig_gpu.update_layout(title="Cluster Topology", template="plotly_white", font=dict(color="black"), xaxis=dict(visible=False), yaxis=dict(visible=False), height=250, showlegend=False)
+            fig_gpu.add_trace(go.Scatter(
+                x=[i%4], y=[-(i//4)], 
+                mode='markers+text', 
+                marker=dict(size=40, symbol='square', color='#34d399'), # Squares!
+                text=[f"GPU{i}"], 
+                textfont=dict(color='black')
+            ))
+        fig_gpu.update_layout(
+            title="Cluster Topology (8x)", 
+            template="plotly_white", 
+            font=dict(color="black"), 
+            xaxis=dict(visible=False, range=[-0.5, 3.5]), # Fixed range for 4 columns
+            yaxis=dict(visible=False, range=[-1.5, 0.5]), # Fixed range for 2 rows
+            height=250, 
+            showlegend=False
+        )
 
         # 4. Shard Map
         fig_shard = go.Figure(go.Treemap(labels=["Model", "Shard 1", "Shard 2"], parents=["", "Model", "Model"], values=[10, 5, 5], root_color="lightgrey"))
         fig_shard.update_layout(title="Weights", template="plotly_white", font=dict(color="black"), margin=dict(t=30,l=0,r=0,b=0))
+
+        # 5. Missing Graphs Added
+        fig_heads = _get_head_sharing_fig(spec)
+        fig_layers = _get_layer_stack_fig(spec)
 
         export_panel(
             spec=spec, cfg=cfg,
             kv_inputs={"batch_size":st.session_state.kv_batch_shared, "seq_len":st.session_state.kv_seq_shared, "kv_dtype":st.session_state.kv_dtype_shared},
             kv_estimate=estimate_kv_cache(spec, st.session_state.kv_batch_shared, st.session_state.kv_seq_shared, st.session_state.kv_dtype_shared),
             gpu_budget_payload=gpu_budget_payload if isinstance(gpu_budget_payload, dict) else None,
-            figures={"architecture": fig_arch, "kv_sweep": fig_kv, "gpu_topology": fig_gpu, "shard_treemap": fig_shard}
+            figures={
+                "architecture": fig_arch, 
+                "kv_sweep": fig_kv, 
+                "gpu_topology": fig_gpu, 
+                "shard_treemap": fig_shard,
+                "head_sharing": fig_heads,
+                "layer_stack": fig_layers
+            }
         )
         if st.button("Close"): st.session_state["show_export_dialog"] = False; st.rerun()
 

@@ -1,26 +1,15 @@
 from __future__ import annotations
 
-import io
 import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+import plotly.io as pio
 
 import streamlit as st
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfgen import canvas
-from reportlab.lib.utils import ImageReader
-
 from anatomy.analyze.kv_cache import format_bytes
-
-try:
-    import plotly.graph_objects as go
-except ImportError:
-    go = None
-
 
 def _now() -> str:
     return datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
-
 
 def _safe_architecture(spec) -> str:
     if hasattr(spec, "model_type") and spec.model_type:
@@ -31,17 +20,10 @@ def _safe_architecture(spec) -> str:
         return str(spec.architectures)
     return "unknown"
 
-
 def build_export_payload(
-    *,
-    spec,
-    cfg: Dict[str, Any],
-    kv_inputs: Dict[str, Any],
-    kv_estimate,
-    gpu_budget: Optional[Dict[str, Any]],
-    figures: Optional[Dict[str, go.Figure]] = None,
-    sections: Optional[List[str]] = None,
+    *, spec, cfg, kv_inputs, kv_estimate, gpu_budget, figures, sections
 ) -> Dict[str, Any]:
+    # Convert figures to HTML divs/JSON for embedding
     return {
         "generated_at": _now(),
         "selected_sections": sections or [],
@@ -57,169 +39,127 @@ def build_export_payload(
         },
         "kv_inputs": kv_inputs,
         "kv_cache": {
-            "bytes_total": kv_estimate.bytes_total,
-            "bytes_per_layer": kv_estimate.bytes_per_layer,
-            "bytes_per_token": kv_estimate.bytes_per_token,
+            "bytes_total": format_bytes(kv_estimate.bytes_total),
+            "bytes_per_layer": format_bytes(kv_estimate.bytes_per_layer),
             "dtype": kv_estimate.dtype,
-            "notes": kv_estimate.notes,
         },
         "gpu_budget": gpu_budget,
-        "raw_config": cfg,
         "figures": figures or {},
     }
 
-
-def export_json(payload: Dict[str, Any]) -> bytes:
-    # Filter out non-serializable figures for JSON export
-    clean_payload = {k: v for k, v in payload.items() if k != "figures"}
-    return json.dumps(clean_payload, indent=2).encode("utf-8")
-
-
-def export_pdf(payload: Dict[str, Any]) -> bytes:
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=A4)
-    width, height = A4
-    margin = 50
-    y = height - margin
-    line_height = 14
-
-    def check_page_break(needed=20):
-        nonlocal y
-        if y < margin + needed:
-            c.showPage()
-            y = height - margin
-
-    def draw_text(text: str, bold=False):
-        nonlocal y
-        check_page_break(line_height)
-        font = "Helvetica-Bold" if bold else "Helvetica"
-        c.setFont(font, 10 if not bold else 12)
-        c.drawString(margin, y, text)
-        y -= line_height
-
-    def draw_image(fig_key: str):
-        nonlocal y
-        figures = payload.get("figures", {})
-        
-        # 1. Check if figure exists in payload
-        if fig_key not in figures:
-            draw_text(f"[Graph '{fig_key}' not found in export payload]", bold=False)
-            return
-
-        fig = figures[fig_key]
-        if not fig:
-            draw_text(f"[Graph '{fig_key}' is None]", bold=False)
-            return
-
-        # 2. Try to render
-        try:
-            # Explicitly force size to avoid weird scaling issues
-            # 'scale' argument improves resolution
-            img_bytes = fig.to_image(format="png", width=600, height=350, scale=2)
-            img = ImageReader(io.BytesIO(img_bytes))
-            
-            img_h = 250
-            check_page_break(img_h + 20)
-            
-            # Draw the image
-            c.drawImage(img, margin, y - img_h, width=500, height=img_h, mask='auto')
-            y -= (img_h + 20)
-            
-        except Exception as e:
-            # 3. Print the EXACT error to the PDF so we can debug
-            error_msg = str(e)
-            draw_text(f"[Failed to render '{fig_key}': {error_msg}]", bold=False)
-            
-            # Common hint if kaleido is missing/broken
-            if "kaleido" in error_msg.lower():
-                draw_text("(Hint: 'pip install -U kaleido' is required)", bold=False)
-            y -= 10
-
+def export_html(payload: Dict[str, Any]) -> str:
     m = payload["model"]
     kv = payload["kv_cache"]
-    sections = payload.get("selected_sections", [])
+    
+    # Generate HTML divs for Plotly figures (interactive)
+    # We use include_plotlyjs='cdn' so the file is smaller, but requires internet. 
+    # Use include_plotlyjs=True for fully offline file (~3MB larger).
+    figs_html = {}
+    for key, fig in payload["figures"].items():
+        if fig:
+            # Force responsive width
+            fig.update_layout(width=None, autosize=True)
+            figs_html[key] = pio.to_html(fig, full_html=False, include_plotlyjs='cdn')
 
-    # Title
-    c.setFont("Helvetica-Bold", 16)
-    c.drawString(margin, y, "hf-model-anatomy Report")
-    y -= 30
-    draw_text(f"Generated: {payload['generated_at']}")
-    draw_text(f"Model: {m['repo_id']} ({m['revision']})")
-    y -= 10
+    html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Report: {m['repo_id']}</title>
+        <meta charset="utf-8">
+        <style>
+            body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; margin: 40px; line-height: 1.6; color: #333; }}
+            h1 {{ border-bottom: 2px solid #eee; padding-bottom: 10px; }}
+            h2 {{ margin-top: 40px; color: #444; border-left: 5px solid #6366f1; padding-left: 10px; }}
+            .metadata {{ background: #f8fafc; padding: 15px; border-radius: 8px; border: 1px solid #e2e8f0; margin-bottom: 30px; }}
+            .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; }}
+            .card {{ background: white; padding: 15px; border: 1px solid #ddd; border-radius: 6px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }}
+            .stat-label {{ font-size: 0.85em; color: #666; text-transform: uppercase; letter-spacing: 0.5px; }}
+            .stat-val {{ font-size: 1.2em; font-weight: 600; color: #111; }}
+            .chart-container {{ margin: 20px 0; border: 1px solid #eee; padding: 10px; border-radius: 8px; }}
+            @media print {{
+                .no-print {{ display: none; }}
+                body {{ margin: 0; }}
+                .chart-container {{ break-inside: avoid; }}
+            }}
+            .btn {{ display: inline-block; padding: 10px 20px; background: #2563eb; color: white; text-decoration: none; border-radius: 5px; font-weight: bold; margin-bottom: 20px; cursor: pointer; }}
+            .btn:hover {{ background: #1d4ed8; }}
+        </style>
+    </head>
+    <body>
+        <div class="no-print" style="text-align: right;">
+            <button class="btn" onclick="window.print()">🖨️ Print / Save as PDF</button>
+        </div>
 
-    if "Summary" in sections:
-        draw_text("Architecture Summary", bold=True)
-        draw_text(f"Type: {m['architecture']}")
-        draw_text(f"Layers: {m['n_layers']} | Hidden: {m['hidden_size']}")
-        draw_text(f"Heads: Q={m['heads_q']}, KV={m['heads_kv']} | Dim: {m['head_dim']}")
+        <h1>Model Anatomy Report</h1>
         
-        draw_text("Visual Architecture", bold=True)
-        # Ensure 'architecture' key matches what is passed in streamlit_app.py
-        draw_image("architecture")
-        y -= 20
+        <div class="metadata">
+            <div class="grid">
+                <div>
+                    <div class="stat-label">Model</div>
+                    <div class="stat-val">{m['repo_id']}</div>
+                    <div style="font-size: 0.9em; color: #666;">{m['revision']}</div>
+                </div>
+                <div>
+                    <div class="stat-label">Architecture</div>
+                    <div class="stat-val">{m['architecture']}</div>
+                    <div>{m['n_layers']} L | {m['hidden_size']} H | {m['heads_q']} Hds</div>
+                </div>
+                <div>
+                    <div class="stat-label">Generated At</div>
+                    <div class="stat-val" style="font-size: 1em;">{payload['generated_at']}</div>
+                </div>
+            </div>
+        </div>
 
-    if "KV Cache" in sections:
-        check_page_break(100)
-        draw_text("KV Cache Analysis", bold=True)
-        draw_text(f"Total Size: {format_bytes(kv['bytes_total'])}")
-        draw_text(f"Per Layer: {format_bytes(kv['bytes_per_layer'])}")
-        draw_text(f"Settings: Batch={payload['kv_inputs']['batch_size']}, Seq={payload['kv_inputs']['seq_len']}, Dtype={payload['kv_inputs']['kv_dtype']}")
+        <h2>1. Architecture</h2>
+        <div class="chart-container">
+            {figs_html.get('architecture', 'No chart available')}
+        </div>
+
+        <h2>2. KV Cache Analysis</h2>
+        <div class="grid" style="margin-bottom: 20px;">
+            <div class="card">
+                <div class="stat-label">Total Cache Size</div>
+                <div class="stat-val">{kv['bytes_total']}</div>
+            </div>
+            <div class="card">
+                <div class="stat-label">Size Per Layer</div>
+                <div class="stat-val">{kv['bytes_per_layer']}</div>
+            </div>
+            <div class="card">
+                <div class="stat-label">Settings</div>
+                <div>Batch: <b>{payload['kv_inputs']['batch_size']}</b></div>
+                <div>Seq: <b>{payload['kv_inputs']['seq_len']}</b></div>
+                <div>Dtype: <b>{payload['kv_inputs']['kv_dtype']}</b></div>
+            </div>
+        </div>
         
-        draw_text("KV Growth Sweep", bold=True)
-        # Ensure 'kv_sweep' key matches what is passed in streamlit_app.py
-        draw_image("kv_sweep")
-        y -= 20
+        <div class="chart-container">
+            {figs_html.get('kv_sweep', 'No chart available')}
+        </div>
 
-    if "GPU" in sections:
-        check_page_break(100)
-        draw_text("GPU Budget & Topology", bold=True)
-        gpu = payload.get("gpu_budget", {})
-        if gpu:
-            draw_text(f"Weights: {gpu.get('weights_formatted', 'N/A')}")
-            draw_text(f"Total VRAM Required: {gpu.get('total_vram_formatted', 'N/A')}")
+        <h2>3. GPU Topology</h2>
+        <div class="chart-container">
+            {figs_html.get('gpu_topology', 'No chart available')}
+        </div>
         
-        # NOTE: If your streamlit_app.py doesn't pass 'gpu_topology', this will show [Graph not found]
-        draw_image("gpu_topology")
-        y -= 20
+        <h2>4. Weight Shards</h2>
+        <div class="chart-container">
+            {figs_html.get('shard_treemap', 'No chart available')}
+        </div>
 
-    if "Shards" in sections:
-        check_page_break()
-        draw_text("Shard Topology", bold=True)
-        draw_image("shard_treemap")
-
-    c.save()
-    buf.seek(0)
-    return buf.read()
-
+    </body>
+    </html>
+    """
+    return html
 
 def export_panel(
-    *,
-    spec,
-    cfg,
-    kv_inputs: Dict[str, Any],
-    kv_estimate,
-    gpu_budget_payload: Optional[Dict[str, Any]],
-    figures: Dict[str, Any],
+    *, spec, cfg, kv_inputs, kv_estimate, gpu_budget_payload, figures
 ) -> None:
-    """
-    Renders the export options in the sidebar or a dialog.
-    """
-    st.markdown("### Export Configuration")
     
-    st.caption("Select sections to include in the PDF report:")
-    c1, c2 = st.columns(2)
-    with c1:
-        inc_sum = st.checkbox("Summary & Arch", value=True)
-        inc_kv = st.checkbox("KV Cache", value=True)
-    with c2:
-        inc_gpu = st.checkbox("GPU Layout", value=True)
-        inc_shards = st.checkbox("Shards", value=False)
-
-    sections = []
-    if inc_sum: sections.append("Summary")
-    if inc_kv: sections.append("KV Cache")
-    if inc_gpu: sections.append("GPU")
-    if inc_shards: sections.append("Shards")
+    st.markdown("### Export Report")
+    st.info("💡 **Tip:** HTML reports are interactive. To save as PDF, open the HTML file and choose **Print -> Save as PDF**.")
 
     payload = build_export_payload(
         spec=spec,
@@ -228,26 +168,26 @@ def export_panel(
         kv_estimate=kv_estimate,
         gpu_budget=gpu_budget_payload,
         figures=figures,
-        sections=sections
+        sections=["All"]
     )
 
-    # Export Buttons
-    st.divider()
-    st.caption("Download Report")
-    
-    b1, b2 = st.columns(2)
-    with b1:
+    # Convert to HTML string
+    html_str = export_html(payload)
+
+    col1, col2 = st.columns(2)
+    with col1:
         st.download_button(
-            "📄 PDF Report",
-            data=export_pdf(payload),
-            file_name=f"report_{spec.repo_id.replace('/', '_')}.pdf",
-            mime="application/pdf",
+            "📄 Download Interactive Report (.html)",
+            data=html_str,
+            file_name=f"report_{spec.repo_id.replace('/', '_')}.html",
+            mime="text/html",
             use_container_width=True,
         )
-    with b2:
+    with col2:
+        # Keep JSON raw data option
         st.download_button(
-            "DATA (JSON)",
-            data=export_json(payload),
+            "💾 Download Raw Data (.json)",
+            data=json.dumps(payload, indent=2, default=str),
             file_name=f"data_{spec.repo_id.replace('/', '_')}.json",
             mime="application/json",
             use_container_width=True,
