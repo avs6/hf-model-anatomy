@@ -61,7 +61,6 @@ def require_login() -> None:
                 st.error("Passwords do not match.")
                 st.stop()
 
-            pw_hash = bcrypt.hashpw(p1.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
             create_user(u.strip(), pw_hash)
 
             _set_authed(u.strip())

@@ -7,4 +7,5 @@ __pycache__/
 .streamlit/secrets.toml
 .hfma/
 .hfma/hfma.db
+_working
 
