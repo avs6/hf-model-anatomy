@@ -14,6 +14,42 @@ if str(REPO_ROOT) not in sys.path:
 
 st.set_page_config(page_title="hf-model-anatomy", layout="wide")
 
+st.markdown(
+    """
+    <style>
+    /* -----------------------------
+       App title (h1) size control
+       ----------------------------- */
+    h1 {
+        font-size: 1.9rem !important;
+        margin-bottom: 0.25rem !important;
+    }
+
+    /* Optional: subtitle spacing */
+    div[data-testid="stCaption"] {
+        margin-top: -0.25rem;
+        margin-bottom: 0.75rem;
+    }
+
+    /* -----------------------------
+       Tabs: bigger + more readable
+       ----------------------------- */
+    button[data-baseweb="tab"] {
+        font-size: 1.05rem !important;
+        padding: 0.6rem 1.1rem !important;
+        min-height: 3rem !important;
+    }
+
+    /* Active tab emphasis */
+    button[data-baseweb="tab"][aria-selected="true"] {
+        font-weight: 600;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
 try:
     # ✅ Correct import: parse_model_input lives in anatomy.hf.repo (NOT anatomy.hf.fetch)
     from anatomy.hf.repo import parse_model_input
@@ -22,6 +58,7 @@ try:
     from app.ui.tables import spec_to_rows, show_table
     from app.ui.charts import kv_cache_panel
     from app.ui.kv_plots import kv_cache_plots_panel  # plots panel
+    from app.ui.attention_math import render_attention_math_panel
     from app.ui.shards_ui import render_shards_panel
     from app.ui.gpu_layout import gpu_budget_panel
     from app.ui.export import export_panel
@@ -433,6 +470,69 @@ with tab_kv:
         dtype=str(kv_dtype),
         compare_pure_transformer=bool(compare_pure),
     )
+
+    # -----------------------------
+    # Phase 2.2: Attention intuition (static / explanatory)
+    # -----------------------------
+    with st.expander("Attention intuition: MHA vs GQA vs MQA (Phase 2.2)", expanded=False):
+        # Pull values safely
+        n_layers = int(getattr(spec, "n_layers", 0) or 0)
+        heads_q = int(getattr(spec, "heads_q", 0) or 0)
+        heads_kv = int(getattr(spec, "heads_kv", 0) or 0) or heads_q
+        head_dim = int(getattr(spec, "head_dim", 0) or 0)
+
+        # Derive attention type using the same logic as normalize/adapters.py
+        attn_type = "unknown"
+        if heads_q > 0 and heads_kv > 0:
+            if heads_kv == heads_q:
+                attn_type = "MHA"
+            elif heads_kv == 1:
+                attn_type = "MQA"
+            elif 1 < heads_kv < heads_q:
+                attn_type = "GQA"
+
+        st.markdown("##### What attention type is this model using?")
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Attention type", attn_type)
+        c2.metric("Q heads", heads_q if heads_q else "—")
+        c3.metric("KV heads", heads_kv if heads_kv else "—")
+        c4.metric("Head dim", head_dim if head_dim else "—")
+
+        st.markdown(
+            """
+            **Key idea:** KV cache size is dominated by how many **KV heads** you store.
+
+            - **MHA**: `kv_heads == q_heads` → highest KV memory, best “independent head” capacity.
+            - **GQA**: `1 < kv_heads < q_heads` → KV memory drops by ~`q_heads / kv_heads`.
+            - **MQA**: `kv_heads == 1` → minimal KV memory, most sharing.
+            """
+        )
+
+        st.markdown("##### Tensor shapes (per layer)")
+        if heads_q and heads_kv and head_dim:
+            st.code(
+                f"""
+            Q: [batch, {heads_q}, seq, {head_dim}]
+            K: [batch, {heads_kv}, seq, {head_dim}]
+            V: [batch, {heads_kv}, seq, {head_dim}]
+            """,
+                language="text",
+            )
+        else:
+            st.caption("Not enough config fields to render concrete shapes (need heads + head_dim).")
+
+        st.markdown("##### Why KV memory changes")
+        st.markdown(
+            """
+            Per layer KV bytes (dense cache) is approximately:
+
+            `bytes_per_layer ≈ 2 × batch × kv_heads × seq × head_dim × dtype_bytes`
+
+            So if you go from **MHA → GQA**, KV drops roughly in proportion to the KV head reduction.
+            """
+        )
+
+
 
 with tab_gpu:
     # weights bytes (optional)
