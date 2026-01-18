@@ -1,4 +1,3 @@
-# app/ui/kv_gpu_overlay.py
 from __future__ import annotations
 
 from typing import Dict, List
@@ -106,15 +105,20 @@ def kv_vs_gpu_overlay_panel(
         seqs = _default_seq_sweep(int(max_seq))
         totals_gib: List[float] = []
         per_layer_gib: List[float] = []
+        deltas_gib: List[float] = []
         rows: List[Dict[str, object]] = []
 
-        for s in seqs:
+        for i, s in enumerate(seqs):
             e = estimate_kv_cache(spec=spec, batch_size=int(batch_size), seq_len=int(s), dtype=str(dtype))
             t_gib = _bytes_to_gib(int(e.bytes_total))
             pl_gib = _bytes_to_gib(int(e.bytes_per_layer))
 
+            # Calculate Delta (marginal cost)
+            d_gib = (t_gib - totals_gib[i-1]) if i > 0 else 0.0
+            
             totals_gib.append(t_gib)
             per_layer_gib.append(pl_gib)
+            deltas_gib.append(d_gib)
 
             fits = "—"
             if eff_budget_bytes > 0 and int(e.bytes_total) > 0:
@@ -131,7 +135,7 @@ def kv_vs_gpu_overlay_panel(
                 }
             )
 
-        # --- Plotly chart (preferred) ---
+        # --- Plotly chart ---
         if go is not None:
             fig = go.Figure()
 
@@ -139,9 +143,15 @@ def kv_vs_gpu_overlay_panel(
                 go.Scatter(
                     x=seqs,
                     y=totals_gib,
+                    customdata=deltas_gib,
                     mode="lines+markers",
                     name="KV total (GiB)",
-                    hovertemplate="seq=%{x}<br>KV=%{y:.3f} GiB<extra></extra>",
+                    hovertemplate=(
+                        "<b>Seq: %{x}</b><br>"
+                        "Total: %{y:.3f} GiB<br>"
+                        "Delta: +%{customdata:.3f} GiB"
+                        "<extra></extra>"
+                    ),
                 )
             )
 
@@ -161,16 +171,24 @@ def kv_vs_gpu_overlay_panel(
                     y=eff_budget_gib,
                     line_width=2,
                     line_dash="dash",
+                    line_color="red",
                     annotation_text="Effective KV budget",
                     annotation_position="top left",
                 )
 
             fig.update_layout(
-                height=420,
-                margin=dict(l=10, r=10, t=10, b=10),
+                title=dict(
+                    text="KV vs GPU memory (overlay)",
+                    x=0.0,
+                    y=0.95,
+                    yanchor="top"
+                ),
+                height=450,
+                margin=dict(l=10, r=10, t=100, b=10),
                 xaxis_title="Sequence length (tokens)",
                 yaxis_title="Memory (GiB)",
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+                hovermode="x unified"
             )
             st.plotly_chart(fig, use_container_width=True, key=f"{kp}__plotly")
 

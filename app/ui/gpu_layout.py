@@ -1,12 +1,16 @@
 # app/ui/gpu_layout.py
 from __future__ import annotations
 
-import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
 
+try:
+    import plotly.graph_objects as go
+except Exception:  # pragma: no cover
+    go = None  # Plotly optional (panel will fall back to table-only if missing)
+
 from anatomy.analyze.gpu_budget import compute_budget, bytes_to_gib
-from anatomy.analyze.kv_cache import estimate_kv_cache, format_bytes
+from anatomy.analyze.kv_cache import format_bytes
 from anatomy.hardware.gpus import GPU_PROFILES
 from anatomy.normalize.canonical import CanonicalModelSpec
 from app.ui.hgx_diagram import render_physical_layout
@@ -15,7 +19,6 @@ from app.ui.hgx_diagram import render_physical_layout
 # -----------------------------
 # Small helpers (UI-safe)
 # -----------------------------
-
 def _safe_int(x, default: int = 1) -> int:
     try:
         return int(x)
@@ -35,7 +38,15 @@ def _tp_pp_controls(*, gpus: int) -> tuple[int, int]:
     # TP control
     with c3:
         if g == 1:
-            st.number_input("Tensor parallel (TP)", min_value=1, max_value=1, value=1, step=1, key="tp_input_disabled", disabled=True)
+            st.number_input(
+                "Tensor parallel (TP)",
+                min_value=1,
+                max_value=1,
+                value=1,
+                step=1,
+                key="tp_input_disabled",
+                disabled=True,
+            )
             tp = 1
         else:
             # valid slider range: [1..g]
@@ -53,7 +64,15 @@ def _tp_pp_controls(*, gpus: int) -> tuple[int, int]:
     # PP control
     with c4:
         if g == 1:
-            st.number_input("Pipeline parallel (PP)", min_value=1, max_value=1, value=1, step=1, key="pp_input_disabled", disabled=True)
+            st.number_input(
+                "Pipeline parallel (PP)",
+                min_value=1,
+                max_value=1,
+                value=1,
+                step=1,
+                key="pp_input_disabled",
+                disabled=True,
+            )
             pp = 1
         else:
             pp_default = st.session_state.get("pp_recommended", max(1, g // max(1, int(tp))))
@@ -72,41 +91,46 @@ def _tp_pp_controls(*, gpus: int) -> tuple[int, int]:
     return tp_i, pp_i
 
 
-def _draw_gpu_bars_avg(
+def _draw_gpu_bars_avg_plotly(
+    *,
     active_gpus: int,
     reserve_gib: float,
     overhead_gib: float,
     weights_gib_avg: float,
     kv_gib_avg: float,
-):
-    fig = plt.figure()
-    ax = plt.gca()
+) -> None:
+    """
+    Stacked per-GPU bars (avg view) using Plotly.
+    """
+    if go is None:
+        st.info("Plotly not available; skipping chart (table + schematic still available).")
+        return
 
-    xs = list(range(active_gpus))
-    bottoms = [0.0] * active_gpus
+    xs = [f"GPU{i}" for i in range(int(active_gpus))]
 
-    ax.bar(xs, [reserve_gib] * active_gpus, bottom=bottoms, label="Reserve")
-    bottoms = [b + reserve_gib for b in bottoms]
+    fig = go.Figure()
+    fig.add_trace(go.Bar(name="Reserve", x=xs, y=[float(reserve_gib)] * len(xs)))
+    fig.add_trace(go.Bar(name="Overhead", x=xs, y=[float(overhead_gib)] * len(xs)))
+    fig.add_trace(go.Bar(name="Weights (avg)", x=xs, y=[float(weights_gib_avg)] * len(xs)))
+    fig.add_trace(go.Bar(name="KV (avg)", x=xs, y=[float(kv_gib_avg)] * len(xs)))
 
-    ax.bar(xs, [overhead_gib] * active_gpus, bottom=bottoms, label="Overhead")
-    bottoms = [b + overhead_gib for b in bottoms]
+    fig.update_layout(
+        barmode="stack",
+        height=420,
+        margin=dict(l=10, r=10, t=80, b=10),
+        yaxis_title="GiB",
+        xaxis_title="",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        title=dict(text="Per-GPU VRAM breakdown (average of active GPUs)", x=0.0),
+    )
 
-    ax.bar(xs, [weights_gib_avg] * active_gpus, bottom=bottoms, label="Weights (avg)")
-    bottoms = [b + weights_gib_avg for b in bottoms]
-
-    ax.bar(xs, [kv_gib_avg] * active_gpus, bottom=bottoms, label="KV (avg)")
-
-    ax.set_xticks(xs, [f"GPU{i}" for i in xs])
-    ax.set_ylabel("GiB")
-    ax.set_title("Per-GPU VRAM breakdown (average of active GPUs)")
-    ax.legend()
-    st.pyplot(fig, clear_figure=True)
+    # IMPORTANT: unique key prevents Streamlit duplicate element id issues
+    st.plotly_chart(fig, use_container_width=True, key="gpu_budget_breakdown_chart")
 
 
 # -----------------------------
 # Main panel
 # -----------------------------
-
 def gpu_budget_panel(
     spec: CanonicalModelSpec,
     *,
@@ -121,10 +145,13 @@ def gpu_budget_panel(
       - TP/PP controls
       - weights_mode / kv_mode
       - reserve slider
-      - overhead slider (new)
+      - overhead slider
       - auto-tune TP×PP grid search
       - per-GPU table
       - HGX schematic render
+
+    Change in this file:
+      - Replace matplotlib chart with Plotly stacked bars.
     """
     st.subheader("Multi-GPU placement · TP/PP · KV & weights budget")
 
@@ -326,7 +353,7 @@ def gpu_budget_panel(
 
     # ---- Chart ----
     if active_gpus > 0:
-        _draw_gpu_bars_avg(
+        _draw_gpu_bars_avg_plotly(
             active_gpus=active_gpus,
             reserve_gib=reserve_gib,
             overhead_gib=overhead_gib_effective,

@@ -176,7 +176,7 @@ def attention_intuition_panel(
     Now includes a "Visualize as" override so the diagram can switch between MHA/GQA/MQA.
     """
     st.markdown("---")
-    st.subheader("Attention Intuition (Option A)")
+    st.subheader("Attention Intuition")
 
     info = infer_attention_type(spec)
 
