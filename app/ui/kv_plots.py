@@ -1,7 +1,5 @@
+# app/ui/kv_plots.py
 from __future__ import annotations
-
-from dataclasses import dataclass
-from typing import Iterable, List, Tuple
 
 import matplotlib.pyplot as plt
 import streamlit as st
@@ -10,135 +8,109 @@ from anatomy.analyze.kv_cache import estimate_kv_cache, format_bytes
 from anatomy.normalize.canonical import CanonicalModelSpec
 
 
-def _gib_to_bytes(gib: float) -> int:
-    return int(gib * 1024**3)
-
-
-def _bytes_to_gib(n: int) -> float:
-    return float(n) / (1024**3)
-
-
-def sweep_kv(
-    spec: CanonicalModelSpec,
-    batch_size: int,
-    dtype: str,
-    seq_lens: List[int],
-):
-    totals = []
-    per_layer = []
-    for s in seq_lens:
-        est = estimate_kv_cache(spec, batch_size=batch_size, seq_len=s, dtype=dtype)
-        totals.append(est.bytes_total)
-        per_layer.append(est.bytes_per_layer)
-    return totals, per_layer
-
-
-def max_seq_under_budget_bytes(
-    spec: CanonicalModelSpec,
-    batch_size: int,
-    dtype: str,
-    budget_bytes: int,
-) -> int:
+def kv_cache_compact_panel(spec: CanonicalModelSpec) -> None:
     """
-    Solve for max seq_len such that:
-      bytes_total = 2 * batch * layers * heads_kv * seq * head_dim * dtype_bytes <= budget
+    A small, self-contained KV visualizer that is safe to render anywhere.
+    Uses its own widget keys to avoid collisions with the main KV panel.
     """
-    est0 = estimate_kv_cache(spec, batch_size=batch_size, seq_len=1, dtype=dtype)
-    layers = est0.layers
-    heads_kv = est0.heads_kv
-    head_dim = est0.head_dim
-
-    # dtype_bytes from delta-per-token-per-layer:
-    # bytes_per_token_per_layer = 2 * batch * heads_kv * head_dim * dtype_bytes
-    if est0.bytes_per_token_per_layer <= 0:
-        return 0
-
-    # bytes_total per token (delta) across all layers:
-    bytes_per_token = est0.bytes_per_token
-    if bytes_per_token <= 0:
-        return 0
-
-    # total bytes = seq_len * bytes_per_token  (since seq_len scales linearly)
-    # (because bytes_per_token is delta for +1 token)
-    max_seq = int(budget_bytes // bytes_per_token)
-    return max(0, max_seq)
-
-
-def plot_context_vs_memory(
-    seq_lens: List[int],
-    totals_bytes: List[int],
-    per_layer_bytes: List[int],
-    budget_bytes: int | None,
-):
-    # Plot 1: total KV
-    fig1 = plt.figure()
-    plt.plot(seq_lens, [_bytes_to_gib(x) for x in totals_bytes])
-    plt.xlabel("Sequence length (tokens)")
-    plt.ylabel("Total KV cache (GiB)")
-    if budget_bytes is not None and budget_bytes > 0:
-        plt.axhline(_bytes_to_gib(budget_bytes))
-    st.pyplot(fig1, clear_figure=True)
-
-    # Plot 2: per-layer KV
-    fig2 = plt.figure()
-    plt.plot(seq_lens, [_bytes_to_gib(x) for x in per_layer_bytes])
-    plt.xlabel("Sequence length (tokens)")
-    plt.ylabel("Per-layer KV cache (GiB)")
-    if budget_bytes is not None and budget_bytes > 0:
-        # budget per layer is not strictly meaningful, but useful as reference:
-        plt.axhline(_bytes_to_gib(budget_bytes))
-    st.pyplot(fig2, clear_figure=True)
-
-
-def kv_budget_panel(
-    spec: CanonicalModelSpec,
-    batch_size: int,
-    seq_len: int,
-    dtype: str,
-):
-    st.subheader("Context length vs KV memory")
+    st.subheader("KV Cache (compact)")
 
     c1, c2, c3 = st.columns(3)
-    kv_budget_gib = c1.number_input("KV budget (GiB)", min_value=0.0, value=8.0, step=0.5)
-    use_pct = c2.number_input("Use % of budget", min_value=1, max_value=100, value=100, step=5)
-    max_seq_limit = c3.selectbox("Max seq to plot", [4096, 8192, 16384, 32768, 65536], index=2)
+    with c1:
+        batch = st.number_input("Batch", 1, 64, 1, step=1, key="kv_compact_b")
+    with c2:
+        seq = st.number_input("Seq", 128, 262144, 2048, step=128, key="kv_compact_s")
+    with c3:
+        dtype = st.selectbox(
+            "Dtype",
+            ["bf16", "fp16", "fp32", "int8"],
+            index=0,
+            key="kv_compact_d",
+        )
 
-    budget_bytes = int(_gib_to_bytes(kv_budget_gib) * (use_pct / 100.0)) if kv_budget_gib > 0 else 0
+    est = estimate_kv_cache(
+        spec=spec,
+        batch_size=int(batch),
+        seq_len=int(seq),
+        dtype=str(dtype),
+    )
 
-    # Current estimate
-    est = estimate_kv_cache(spec, batch_size=batch_size, seq_len=seq_len, dtype=dtype)
+    g1, g2 = st.columns(2)
 
-    # Fits?
-    fits = (budget_bytes > 0) and (est.bytes_total <= budget_bytes)
+    # ---- Bar: total vs per-layer ----
+    with g1:
+        fig, ax = plt.subplots(figsize=(4, 3))
+        ax.bar(
+            ["Total", "Per-layer"],
+            [est.bytes_total / 1024**3, est.bytes_per_layer / 1024**3],
+        )
+        ax.set_ylabel("GiB")
+        ax.set_title("KV Memory")
+        st.pyplot(fig, clear_figure=True)
 
-    cA, cB, cC = st.columns(3)
-    cA.metric("KV total @ current", format_bytes(est.bytes_total))
-    cB.metric("Budget (effective)", format_bytes(budget_bytes) if budget_bytes > 0 else "—")
-    cC.metric("Fits?", "YES" if fits else ("NO" if budget_bytes > 0 else "—"))
+    # ---- Line: sweep ----
+    with g2:
+        base = int(seq)
+        seqs = sorted(set([256, 512, 1024, 2048, 4096, 8192, base, base * 2, max(256, base // 2)]))
+        seqs = [s for s in seqs if 128 <= s <= 262144]
 
-    if budget_bytes > 0 and est.bytes_per_token > 0:
-        max_seq = max_seq_under_budget_bytes(spec, batch_size=batch_size, dtype=dtype, budget_bytes=budget_bytes)
-        st.info(f"Max context under budget (approx): **{max_seq:,} tokens**")
+        totals = []
+        for s in seqs:
+            e = estimate_kv_cache(spec=spec, batch_size=int(batch), seq_len=int(s), dtype=str(dtype))
+            totals.append(e.bytes_total / 1024**3)
 
-    # Sweep (power-of-two-ish) up to max_seq_limit
-    seq_lens = [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
-    if max_seq_limit > 16384:
-        seq_lens += [32768]
-    if max_seq_limit > 32768:
-        seq_lens += [65536]
-    seq_lens = [s for s in seq_lens if s <= max_seq_limit]
+        fig, ax = plt.subplots(figsize=(4, 3))
+        ax.plot(seqs, totals, marker="o")
+        ax.set_xlabel("Sequence length")
+        ax.set_ylabel("GiB")
+        ax.set_title("KV vs Context")
+        st.pyplot(fig, clear_figure=True)
 
-    totals, per_layer = sweep_kv(spec, batch_size=batch_size, dtype=dtype, seq_lens=seq_lens)
+    st.caption(
+        f"Total: {format_bytes(est.bytes_total)} • "
+        f"Per-layer: {format_bytes(est.bytes_per_layer)} • "
+        f"Δ/token: {format_bytes(est.bytes_per_token)}"
+    )
 
-    st.caption("Plots are linear in sequence length because KV storage scales linearly with tokens.")
-    plot_context_vs_memory(seq_lens, totals, per_layer, budget_bytes if budget_bytes > 0 else None)
 
-    with st.expander("Sweep table (GiB)"):
-        rows = []
-        for s, tb, pl in zip(seq_lens, totals, per_layer):
-            rows.append({
-                "seq_len": s,
-                "total_kv_gib": round(_bytes_to_gib(tb), 4),
-                "per_layer_kv_gib": round(_bytes_to_gib(pl), 4),
-            })
-        st.dataframe(rows, width="stretch")
+def kv_size_vs_seq_plot(
+    spec: CanonicalModelSpec,
+    *,
+    batch_size: int,
+    dtype: str,
+    max_seq: int = 32768,
+) -> None:
+    """
+    Standalone plot helper (kept for backward compatibility).
+    Uses dedicated widget keys to avoid collisions.
+    """
+    st.subheader("KV Cache vs Context Length")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        max_seq = st.number_input(
+            "Max seq for plot",
+            min_value=512,
+            value=int(max_seq),
+            step=512,
+            key="kv_plot_max_seq",
+        )
+    with c2:
+        step = st.number_input("Step", min_value=128, value=512, step=128, key="kv_plot_step")
+
+    xs = list(range(int(step), int(max_seq) + 1, int(step)))
+    ys_gib = []
+    for s in xs:
+        est = estimate_kv_cache(spec=spec, batch_size=int(batch_size), seq_len=int(s), dtype=str(dtype))
+        ys_gib.append(est.bytes_total / (1024**3))
+
+    fig = plt.figure()
+    ax = plt.gca()
+    ax.plot(xs, ys_gib)
+    ax.set_xlabel("Sequence length (tokens)")
+    ax.set_ylabel("KV cache (GiB)")
+    ax.set_title("KV cache growth (static estimate)")
+    st.pyplot(fig, clear_figure=True)
+
+
+__all__ = ["kv_cache_compact_panel", "kv_size_vs_seq_plot"]

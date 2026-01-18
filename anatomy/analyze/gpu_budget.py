@@ -1,63 +1,302 @@
+# anatomy/analyze/gpu_budget.py
 from __future__ import annotations
 
 from dataclasses import dataclass
 from math import ceil
-from typing import Literal, Optional, List
+from typing import List, Optional, Literal
 
 from anatomy.analyze.kv_cache import estimate_kv_cache
 from anatomy.normalize.canonical import CanonicalModelSpec
 
+
+# ----------------------------
+# Helpers
+# ----------------------------
 
 def gib_to_bytes(gib: float) -> int:
     return int(gib * 1024**3)
 
 
 def bytes_to_gib(n: int) -> float:
-    return float(n) / (1024**3)
+    return n / (1024**3)
 
 
-@dataclass
-class BudgetResult:
+# ----------------------------
+# Single-GPU estimate
+# ----------------------------
+
+@dataclass(frozen=True)
+class MemoryEstimate:
     vram_bytes: int
-    usable_bytes: int
     reserve_bytes: int
+    overhead_bytes: int
+    usable_bytes: int
 
-    weights_bytes_total: int
-    kv_bytes_total: int
+    weights_bytes: int
+    kv_bytes: int
 
+    total_bytes: int
+    headroom_bytes: int
+    fits: bool
+
+    max_seq_under_budget: Optional[int]
+    notes: str
+
+
+def estimate_single_gpu_memory(
+    spec: CanonicalModelSpec,
+    *,
+    vram_gib: float,
+    reserve_pct: float,
+    overhead_gib: float,
+    batch_size: int,
+    seq_len: int,
+    kv_dtype: str,
+    weights_bytes_total: int,
+    kv_mode: Literal["replicated", "tp_sharded"] = "replicated",
+    tp: int = 1,
+) -> MemoryEstimate:
+    """
+    Single-GPU static memory estimate.
+    Used for:
+      - quick sanity checks
+      - standalone “single GPU” panel
+      - internal validation
+    """
+
+    vram_bytes = gib_to_bytes(vram_gib)
+    reserve_bytes = int(vram_bytes * reserve_pct)
+    overhead_bytes = gib_to_bytes(overhead_gib)
+    usable_bytes = max(0, vram_bytes - reserve_bytes - overhead_bytes)
+
+    # Weights
+    if kv_mode == "tp_sharded" and tp > 1:
+        weights_bytes = weights_bytes_total // tp
+    else:
+        weights_bytes = weights_bytes_total
+
+    # KV
+    kv_est = estimate_kv_cache(
+        spec=spec,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        dtype=kv_dtype,
+    )
+    kv_total = kv_est.bytes_total
+
+    if kv_mode == "tp_sharded" and tp > 1:
+        kv_bytes = kv_total // tp
+    else:
+        kv_bytes = kv_total
+
+    total = weights_bytes + kv_bytes
+    headroom = usable_bytes - total
+    fits = headroom >= 0
+
+    # Max-seq heuristic
+    max_seq = None
+    if kv_est.bytes_per_token > 0:
+        max_seq = int(seq_len + max(0, headroom) // kv_est.bytes_per_token)
+
+    return MemoryEstimate(
+        vram_bytes=vram_bytes,
+        reserve_bytes=reserve_bytes,
+        overhead_bytes=overhead_bytes,
+        usable_bytes=usable_bytes,
+        weights_bytes=weights_bytes,
+        kv_bytes=kv_bytes,
+        total_bytes=total,
+        headroom_bytes=headroom,
+        fits=fits,
+        max_seq_under_budget=max_seq,
+        notes="Static single-GPU estimate. Engines may page/recompute KV.",
+    )
+
+
+# ----------------------------
+# Multi-GPU placement result
+# ----------------------------
+
+@dataclass(frozen=True)
+class PlacementResult:
     gpus: int
     tp: int
     pp: int
 
+    vram_bytes: int
+    usable_bytes: int
+    reserve_bytes: int
+    overhead_bytes: int
+
+    weights_bytes_total: int
+    kv_bytes_total: int
+
     weights_mode: Literal["replicated", "tp_sharded"]
     kv_mode: Literal["replicated", "tp_sharded"]
 
-    # Per-GPU arrays (len = gpus). Idle GPUs get 0 weights/kv.
+    stage_of_gpu: List[Optional[int]]
     weights_per_gpu: List[int]
     kv_per_gpu: List[int]
-    stage_of_gpu: List[Optional[int]]
 
-    # Aggregates
     total_per_gpu: List[int]
     headroom_per_gpu: List[int]
+
     fits_all: bool
-
-    # Context bound under the tightest GPU headroom
     max_seq_under_budget: Optional[int]
-
     notes: str
 
 
-def _split_even(total: int, parts: int) -> List[int]:
-    if parts <= 0:
-        return []
-    base = total // parts
-    rem = total % parts
-    out = [base] * parts
-    for i in range(rem):
-        out[i] += 1
-    return out
+# ----------------------------
+# Core PP + TP computation
+# ----------------------------
 
+def compute_placement(
+    spec: CanonicalModelSpec,
+    *,
+    gpus: int,
+    tp: int,
+    pp: int,
+    vram_gib: float,
+    reserve_pct: float,
+    overhead_gib_per_gpu: float,
+    batch_size: int,
+    seq_len: int,
+    kv_dtype: str,
+    weights_bytes_total: int,
+    weights_mode: Literal["replicated", "tp_sharded"],
+    kv_mode: Literal["replicated", "tp_sharded"],
+) -> PlacementResult:
+    """
+    PP + TP aware static placement model.
+    Keeps:
+      - HGX layouts
+      - per-GPU arrays
+      - headroom + max context logic
+    """
+
+    gpus = max(1, int(gpus))
+    tp = max(1, int(tp))
+    pp = max(1, int(pp))
+
+    vram_bytes = gib_to_bytes(vram_gib)
+    reserve_bytes = int(vram_bytes * reserve_pct)
+    overhead_bytes = gib_to_bytes(overhead_gib_per_gpu)
+    usable_bytes = max(0, vram_bytes - reserve_bytes - overhead_bytes)
+
+    # ---- KV estimate (full model)
+    kv_est = estimate_kv_cache(
+        spec=spec,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        dtype=kv_dtype,
+    )
+    kv_total = int(kv_est.bytes_total)
+
+    # ---- GPU → PP stage mapping
+    required = tp * pp
+    stage_of_gpu: List[Optional[int]] = []
+    for i in range(gpus):
+        if i < required:
+            stage_of_gpu.append(i // tp)
+        else:
+            stage_of_gpu.append(None)
+
+    # ---- Split weights across PP
+    weights_by_stage = [0] * pp
+    if weights_bytes_total > 0:
+        base = weights_bytes_total // pp
+        rem = weights_bytes_total % pp
+        for s in range(pp):
+            weights_by_stage[s] = base + (1 if s < rem else 0)
+
+    # ---- Split KV across PP (layer-even)
+    kv_by_stage = [0] * pp
+    if kv_total > 0:
+        base = kv_total // pp
+        rem = kv_total % pp
+        for s in range(pp):
+            kv_by_stage[s] = base + (1 if s < rem else 0)
+
+    weights_per_gpu = [0] * gpus
+    kv_per_gpu = [0] * gpus
+
+    for i in range(gpus):
+        s = stage_of_gpu[i]
+        if s is None:
+            continue
+
+        # Weights
+        if weights_mode == "replicated":
+            weights_per_gpu[i] = weights_bytes_total
+        else:
+            weights_per_gpu[i] = int(ceil(weights_by_stage[s] / tp))
+
+        # KV
+        if kv_mode == "replicated":
+            kv_per_gpu[i] = kv_by_stage[s]
+        else:
+            kv_per_gpu[i] = int(ceil(kv_by_stage[s] / tp))
+
+    total_per_gpu = [
+        reserve_bytes + overhead_bytes + weights_per_gpu[i] + kv_per_gpu[i]
+        if stage_of_gpu[i] is not None
+        else 0
+        for i in range(gpus)
+    ]
+
+    headroom_per_gpu = [
+        vram_bytes - total_per_gpu[i] if stage_of_gpu[i] is not None else 0
+        for i in range(gpus)
+    ]
+
+    fits_all = all(
+        headroom_per_gpu[i] >= 0
+        for i in range(min(gpus, required))
+    )
+
+    # ---- Max context heuristic
+    max_seq = None
+    if kv_est.bytes_per_token > 0:
+        active = [i for i in range(gpus) if stage_of_gpu[i] is not None]
+        if active:
+            kv_budget_min = min(
+                usable_bytes - weights_per_gpu[i]
+                for i in active
+            )
+            if kv_budget_min > 0:
+                per_gpu_bpt = kv_est.bytes_per_token
+                per_gpu_bpt = int(ceil(per_gpu_bpt / pp))
+                if kv_mode == "tp_sharded" and tp > 1:
+                    per_gpu_bpt = int(ceil(per_gpu_bpt / tp))
+                if per_gpu_bpt > 0:
+                    max_seq = kv_budget_min // per_gpu_bpt
+
+    return PlacementResult(
+        gpus=gpus,
+        tp=tp,
+        pp=pp,
+        vram_bytes=vram_bytes,
+        usable_bytes=usable_bytes,
+        reserve_bytes=reserve_bytes,
+        overhead_bytes=overhead_bytes,
+        weights_bytes_total=weights_bytes_total,
+        kv_bytes_total=kv_total,
+        weights_mode=weights_mode,
+        kv_mode=kv_mode,
+        stage_of_gpu=stage_of_gpu,
+        weights_per_gpu=weights_per_gpu,
+        kv_per_gpu=kv_per_gpu,
+        total_per_gpu=total_per_gpu,
+        headroom_per_gpu=headroom_per_gpu,
+        fits_all=fits_all,
+        max_seq_under_budget=max_seq,
+        notes="Static PP+TP estimate. Real runtimes may page, recompute, or fuse.",
+    )
+
+
+# ----------------------------
+# Backward-compatible wrapper
+# ----------------------------
 
 def compute_budget(
     spec: CanonicalModelSpec,
@@ -71,131 +310,27 @@ def compute_budget(
     seq_len: int,
     kv_dtype: str,
     weights_bytes_total: int,
-    weights_mode: Literal["replicated", "tp_sharded"] = "tp_sharded",
-    kv_mode: Literal["replicated", "tp_sharded"] = "tp_sharded",
-) -> BudgetResult:
+    weights_mode: Literal["replicated", "tp_sharded"],
+    kv_mode: Literal["replicated", "tp_sharded"],
+    overhead_gib_per_gpu: float = 0.0,
+):
     """
-    PP-aware budget model (DP=1).
-
-    Assumptions:
-      - Model layers split across PP stages (~even).
-      - Each stage uses TP-way tensor parallel within the stage.
-      - Total required GPUs for full placement = tp * pp.
-      - If gpus > tp*pp, extras are treated as idle.
-      - If gpus < tp*pp, we still compute, but you'll likely be "NO FIT" / incomplete placement.
-
-    Weights:
-      - replicated: full weights on each active GPU (worst-case)
-      - tp_sharded: weights split by PP then sharded by TP within each stage
-        => weights_per_active_gpu ~ weights_total / (pp*tp)
-
-    KV:
-      - KV tied to layers, so it splits across PP stages:
-        kv_stage ~ kv_total / pp
-      - replicated: each GPU in that stage holds full stage KV (worst-case)
-      - tp_sharded: shard stage KV across TP GPUs in the stage (best-case)
+    Compatibility wrapper used by existing UI code.
+    Returns PlacementResult (same fields UI expects).
     """
-    gpus = max(1, int(gpus))
-    tp = max(1, int(tp))
-    pp = max(1, int(pp))
 
-    vram_bytes = gib_to_bytes(vram_gib)
-    reserve_bytes = int(vram_bytes * reserve_pct)
-    usable_bytes = max(0, vram_bytes - reserve_bytes)
-
-    kv = estimate_kv_cache(spec, batch_size=batch_size, seq_len=seq_len, dtype=kv_dtype)
-    kv_total = int(kv.bytes_total)
-
-    # GPU -> stage mapping: first tp GPUs are stage 0, next tp GPUs stage 1, ...
-    required = tp * pp
-    stage_of_gpu: List[Optional[int]] = []
-    for i in range(gpus):
-        if i < required:
-            stage_of_gpu.append(i // tp)
-        else:
-            stage_of_gpu.append(None)
-
-    # Split weights across PP stages (even)
-    weights_by_stage = _split_even(int(weights_bytes_total), pp) if weights_bytes_total else [0] * pp
-
-    # Split KV across stages (even; can refine later by layer counts per stage)
-    kv_by_stage = _split_even(int(kv_total), pp) if kv_total else [0] * pp
-
-    weights_per_gpu: List[int] = [0] * gpus
-    kv_per_gpu: List[int] = [0] * gpus
-
-    for i in range(gpus):
-        s = stage_of_gpu[i]
-        if s is None:
-            continue
-
-        # Weights per GPU
-        if weights_mode == "replicated":
-            weights_per_gpu[i] = int(weights_bytes_total)
-        else:
-            # stage shard then TP shard
-            weights_per_gpu[i] = int(ceil(weights_by_stage[s] / tp)) if weights_bytes_total else 0
-
-        # KV per GPU
-        if kv_mode == "replicated":
-            kv_per_gpu[i] = int(kv_by_stage[s])
-        else:
-            kv_per_gpu[i] = int(ceil(kv_by_stage[s] / tp)) if kv_total else 0
-
-    total_per_gpu = [weights_per_gpu[i] + kv_per_gpu[i] for i in range(gpus)]
-    headroom_per_gpu = [usable_bytes - total_per_gpu[i] for i in range(gpus)]
-    fits_all = all(h >= 0 for h in headroom_per_gpu[: min(gpus, required)])  # check active GPUs only
-
-    notes = ""
-    max_seq = None
-
-    # Max context: limited by tightest active GPU KV headroom after weights
-    if kv.bytes_per_token > 0:
-        # For each active GPU, compute available bytes for KV at seq (ignoring current seq)
-        # kv_budget = usable - weights_per_gpu (KV allocation depends on mode)
-        active_indices = [i for i in range(gpus) if stage_of_gpu[i] is not None]
-        if active_indices:
-            kv_budget_min = min(usable_bytes - weights_per_gpu[i] for i in active_indices)
-            if kv_budget_min <= 0:
-                max_seq = 0
-            else:
-                # bytes_per_token is for full model. With PP+TP sharding, per-GPU bytes/token changes:
-                # - PP splits layers => /pp
-                # - TP sharding (best-case) => /tp
-                # - replicated KV => no TP division
-                per_gpu_bytes_per_token = kv.bytes_per_token
-
-                # account PP
-                per_gpu_bytes_per_token = int(ceil(per_gpu_bytes_per_token / pp)) if pp > 1 else per_gpu_bytes_per_token
-
-                # account KV mode
-                if kv_mode == "tp_sharded" and tp > 1:
-                    per_gpu_bytes_per_token = int(ceil(per_gpu_bytes_per_token / tp))
-
-                if per_gpu_bytes_per_token > 0:
-                    max_seq = int(kv_budget_min // per_gpu_bytes_per_token)
-                else:
-                    max_seq = 0
-    else:
-        notes = "KV estimate not available (missing layers/heads/head_dim)."
-
-    return BudgetResult(
-        vram_bytes=vram_bytes,
-        usable_bytes=usable_bytes,
-        reserve_bytes=reserve_bytes,
-        weights_bytes_total=int(weights_bytes_total),
-        kv_bytes_total=kv_total,
+    return compute_placement(
+        spec=spec,
         gpus=gpus,
         tp=tp,
         pp=pp,
+        vram_gib=vram_gib,
+        reserve_pct=reserve_pct,
+        overhead_gib_per_gpu=overhead_gib_per_gpu,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        kv_dtype=kv_dtype,
+        weights_bytes_total=weights_bytes_total,
         weights_mode=weights_mode,
         kv_mode=kv_mode,
-        weights_per_gpu=weights_per_gpu,
-        kv_per_gpu=kv_per_gpu,
-        stage_of_gpu=stage_of_gpu,
-        total_per_gpu=total_per_gpu,
-        headroom_per_gpu=headroom_per_gpu,
-        fits_all=fits_all,
-        max_seq_under_budget=max_seq,
-        notes=notes,
     )

@@ -1,40 +1,102 @@
+# app/ui/hgx_diagram.py
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Dict
+from typing import List, Optional
 
-import matplotlib.pyplot as plt
 import streamlit as st
 
-from anatomy.analyze.gpu_budget import bytes_to_gib
+
+# ---------------------------
+# Simple “HGX-style” topology
+# ---------------------------
+# - 8 GPU → 2×4 grid
+# - NVLink schematic (row + column + cross links)
+# - Portable rendering (Markdown Mermaid)
 
 
 @dataclass(frozen=True)
-class GPUBox:
+class GpuBox:
     idx: int
-    x: float
-    y: float
-    w: float
-    h: float
+    stage: Optional[int]
+    reserve: str
+    weights: str
+    kv: str
+    total: str
+    headroom: str
+    active: bool
 
 
-def _center(b: GPUBox) -> Tuple[float, float]:
-    return (b.x + b.w / 2.0, b.y + b.h / 2.0)
+# ---------- NVLink topology helpers ----------
+
+def _nvlink_pairs_8() -> List[tuple[int, int]]:
+    pairs = []
+    row0 = [0, 1, 2, 3]
+    row1 = [4, 5, 6, 7]
+
+    for r in (row0, row1):
+        pairs += [(r[i], r[i + 1]) for i in range(len(r) - 1)]
+
+    pairs += [(0, 4), (1, 5), (2, 6), (3, 7)]
+    pairs += [(1, 4), (2, 7)]
+    return pairs
 
 
-def _line(ax, a: GPUBox, b: GPUBox, style: str = "-", lw: float = 1.2):
-    ax.plot([_center(a)[0], _center(b)[0]], [_center(a)[1], _center(b)[1]], style, linewidth=lw)
+def _nvlink_pairs_linear(n: int) -> List[tuple[int, int]]:
+    return [(i, i + 1) for i in range(max(0, n - 1))]
 
 
-def _layout_grid(gpus: int) -> Tuple[int, int]:
-    if gpus <= 2:
-        return 1, gpus
-    if gpus <= 4:
-        return 2, 2
-    if gpus <= 6:
-        return 2, 3
-    return 2, 4  # 7..8 -> HGX-ish
+def _render_topology_mermaid(gpus: int, show_nvlink: bool) -> str:
+    lines = ["flowchart LR"]
 
+    for i in range(gpus):
+        lines.append(f'  G{i}["GPU{i}"]')
+
+    if not show_nvlink:
+        return "\n".join(lines)
+
+    pairs = _nvlink_pairs_8() if gpus == 8 else _nvlink_pairs_linear(gpus)
+    for a, b in pairs:
+        if a < gpus and b < gpus:
+            lines.append(f"  G{a} ---|NVLink| G{b}")
+
+    return "\n".join(lines)
+
+
+# ---------- GPU card HTML ----------
+
+def _gpu_card_html(box: GpuBox, vram_gib: float) -> str:
+    stage_txt = f"S{box.stage}" if box.stage is not None else "IDLE"
+    border = "2px solid #16a34a" if box.active else "1px solid #374151"
+    bg = "#0b1220" if box.active else "#0b0f19"
+
+    return f"""
+    <div style="
+        border:{border};
+        border-radius:14px;
+        padding:10px 12px;
+        background:{bg};
+        min-width:170px;
+        font-family: ui-sans-serif, system-ui, -apple-system;
+    ">
+      <div style="font-weight:700; margin-bottom:6px;">
+        GPU{box.idx} · {stage_txt}
+      </div>
+      <div style="opacity:.85; font-size:12px; margin-bottom:6px;">
+        VRAM: {vram_gib:.0f} GiB
+      </div>
+      <div style="font-size:12px; line-height:1.45;">
+        <div><b>Reserve</b>: {box.reserve}</div>
+        <div><b>Weights</b>: {box.weights}</div>
+        <div><b>KV</b>: {box.kv}</div>
+        <div><b>Total</b>: {box.total}</div>
+        <div><b>Headroom</b>: {box.headroom}</div>
+      </div>
+    </div>
+    """
+
+
+# ---------- Main renderer ----------
 
 def render_physical_layout(
     *,
@@ -46,119 +108,95 @@ def render_physical_layout(
     reserve_bytes: int,
     weights_per_gpu: List[int],
     kv_per_gpu: List[int],
-):
-    gpus = max(1, int(gpus))
-    rows, cols = _layout_grid(gpus)
+) -> None:
+    g = max(1, int(gpus))
+    vram_gib = float(vram_bytes) / (1024**3)
 
-    # geometry
-    pad_x, pad_y = 0.35, 0.35
-    gap_x, gap_y = 0.35, 0.35
-    box_w, box_h = 1.75, 0.95
+    st.markdown(f"**{title}**")
+    st.caption(f"Topology: {gpu_profile_name} · GPUs={g}")
 
-    width = pad_x * 2 + cols * box_w + (cols - 1) * gap_x
-    height = pad_y * 2 + rows * box_h + (rows - 1) * gap_y
+    # IMPORTANT: unique key to avoid collisions if this is rendered in >1 panel/tab
+    nv_key = f"show_nvlink_schematic::{gpu_profile_name}::{g}::{title}"
 
-    fig = plt.figure()
-    ax = plt.gca()
-    ax.set_title(f"{title} · {gpu_profile_name} · {gpus} GPU")
-    ax.set_xlim(0, width)
-    ax.set_ylim(0, height)
-    ax.axis("off")
+    show_nvlink = st.checkbox(
+        "Show NVLink connections (schematic)",
+        value=True,
+        key=nv_key,
+    )
 
-    # boxes row-major but visually top row first
-    boxes: List[GPUBox] = []
-    idx = 0
-    for r in range(rows):
-        y = height - pad_y - box_h - r * (box_h + gap_y)
-        for c in range(cols):
-            x = pad_x + c * (box_w + gap_x)
-            boxes.append(GPUBox(idx=idx, x=x, y=y, w=box_w, h=box_h))
-            idx += 1
+    # ---- Mermaid topology (portable) ----
+    st.markdown("##### NVLink / fabric (schematic)")
+    diagram = _render_topology_mermaid(g, bool(show_nvlink))
+    st.markdown(f"```mermaid\n{diagram}\n```")
 
-    # NVLink-ish adjacency + cross links for 2-row boards
-    def active(i: int) -> bool:
-        return i < gpus and stage_of_gpu[i] is not None
+    # ---- GPU cards ----
+    st.markdown("##### GPUs (physical placement schematic)")
 
-    for r in range(rows):
-        for c in range(cols):
-            i = r * cols + c
-            if not active(i):
-                continue
-            if c + 1 < cols:
-                j = r * cols + (c + 1)
-                if active(j):
-                    _line(ax, boxes[i], boxes[j], "-", 1.1)
-            if r + 1 < rows:
-                j = (r + 1) * cols + c
-                if active(j):
-                    _line(ax, boxes[i], boxes[j], "-", 1.1)
+    def _smart(b: int) -> str:
+        gib = float(b) / (1024**3)
+        if gib < 0.01:
+            return f"{int(b)} B"
+        return f"{gib:.2f} GiB"
 
-    if rows == 2:
-        for c in range(cols - 1):
-            a = 0 * cols + c
-            b = 1 * cols + (c + 1)
-            if active(a) and active(b):
-                _line(ax, boxes[a], boxes[b], "--", 1.0)
+    # Safely read arrays even if callers pass shorter lists
+    def _get_stage(i: int) -> Optional[int]:
+        return stage_of_gpu[i] if i < len(stage_of_gpu) else None
 
-            a2 = 0 * cols + (c + 1)
-            b2 = 1 * cols + c
-            if active(a2) and active(b2):
-                _line(ax, boxes[a2], boxes[b2], "--", 1.0)
+    def _get_w(i: int) -> int:
+        return int(weights_per_gpu[i]) if i < len(weights_per_gpu) else 0
 
-    # per-GPU text
-    vram_gib = bytes_to_gib(vram_bytes)
-    reserve_gib = bytes_to_gib(reserve_bytes)
+    def _get_k(i: int) -> int:
+        return int(kv_per_gpu[i]) if i < len(kv_per_gpu) else 0
 
-    for b in boxes:
-        i = b.idx
-        rect = plt.Rectangle((b.x, b.y), b.w, b.h, fill=False)
-        ax.add_patch(rect)
+    boxes: List[GpuBox] = []
+    for i in range(g):
+        stage = _get_stage(i)
+        active = stage is not None
+        w = _get_w(i)
+        k = _get_k(i)
+        tot = int(reserve_bytes) + int(w) + int(k)
+        head = int(vram_bytes) - tot if active else 0
 
-        if i >= gpus:
-            ax.text(b.x + 0.08, b.y + b.h - 0.15, f"GPU{i}", fontsize=10, va="top")
-            ax.text(b.x + 0.08, b.y + b.h - 0.35, "N/A", fontsize=9, va="top")
-            continue
+        boxes.append(
+            GpuBox(
+                idx=i,
+                stage=stage,
+                reserve=_smart(int(reserve_bytes)),
+                weights=_smart(w),
+                kv=_smart(k),
+                total=_smart(tot),
+                headroom=_smart(head) if active else "—",
+                active=active,
+            )
+        )
 
-        s = stage_of_gpu[i]
-        ax.text(b.x + 0.08, b.y + b.h - 0.15, f"GPU{i}  (S{s if s is not None else '—'})", fontsize=10, va="top")
-
-        if s is None:
-            ax.text(b.x + 0.08, b.y + b.h - 0.35, "IDLE", fontsize=9, va="top")
-            continue
-
-        w_g = bytes_to_gib(weights_per_gpu[i])
-        k_g = bytes_to_gib(kv_per_gpu[i])
-        used = reserve_gib + w_g + k_g
-        free = vram_gib - used
-
-        lines = [
-            f"VRAM: {vram_gib:.0f} GiB",
-            f"Reserve: {reserve_gib:.2f}",
-            f"Weights: {w_g:.2f}",
-            f"KV: {k_g:.2f}",
-            f"Free: {free:.2f}",
+    # ---------------- Layout (exact shapes for 1/2/4/8/16) ----------------
+    if g == 1:
+        rows = [[0]]
+    elif g == 2:
+        rows = [[0, 1]]
+    elif g == 4:
+        rows = [[0, 1], [2, 3]]
+    elif g == 8:
+        rows = [[0, 1, 2, 3], [4, 5, 6, 7]]
+    elif g == 16:
+        rows = [
+            [0, 1, 2, 3],
+            [4, 5, 6, 7],
+            [8, 9, 10, 11],
+            [12, 13, 14, 15],
         ]
-        yy = b.y + b.h - 0.34
-        for ln in lines:
-            ax.text(b.x + 0.08, yy, ln, fontsize=9, va="top")
-            yy -= 0.16
+    else:
+        # fallback
+        rows = [list(range(g))]
 
-    # stage boxes (PP)
-    # Compute a bounding rectangle around all GPUs in each stage
-    stage_to_boxes: Dict[int, List[GPUBox]] = {}
-    for i in range(min(gpus, len(stage_of_gpu))):
-        s = stage_of_gpu[i]
-        if s is None:
+    for r in rows:
+        if not r:
             continue
-        stage_to_boxes.setdefault(s, []).append(boxes[i])
-
-    for s, bxs in stage_to_boxes.items():
-        min_x = min(b.x for b in bxs) - 0.08
-        min_y = min(b.y for b in bxs) - 0.08
-        max_x = max(b.x + b.w for b in bxs) + 0.08
-        max_y = max(b.y + b.h for b in bxs) + 0.08
-        stage_rect = plt.Rectangle((min_x, min_y), max_x - min_x, max_y - min_y, fill=False, linestyle=":")
-        ax.add_patch(stage_rect)
-        ax.text(min_x + 0.06, max_y - 0.06, f"Stage S{s}", fontsize=10, va="top")
-
-    st.pyplot(fig, clear_figure=True)
+        cols = st.columns(len(r))
+        for j, gpu_idx in enumerate(r):
+            with cols[j]:
+                st.markdown(
+                    _gpu_card_html(boxes[gpu_idx], vram_gib),
+                    unsafe_allow_html=True,
+                )
