@@ -471,8 +471,7 @@ with tab_kv:
         dtype=str(kv_dtype),
         compare_pure_transformer=bool(compare_pure),
     )
-    
-    st.divider()
+
     # ----------------------------------------
     # Option A: Attention intuition (Plotly)
     # ----------------------------------------
@@ -534,7 +533,6 @@ with tab_kv:
             "- **GQA**: multiple Q heads share a smaller set of KV heads/groups.\n"
             "- **MQA**: all Q heads share a single KV head/group.\n"
             "\n"
-            "**TODO (later):** runtime probe to confirm attention kernels / impl (FlashAttn, MLA, etc.)."
         )
 
 
