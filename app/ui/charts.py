@@ -6,6 +6,33 @@ from anatomy.analyze.kv_cache import estimate_kv_cache, format_bytes
 from anatomy.normalize.canonical import CanonicalModelSpec
 
 
+def _attention_type(spec: CanonicalModelSpec) -> str:
+    """
+    Derive attention type from CanonicalModelSpec:
+      - MHA: heads_kv == heads_q
+      - MQA: heads_kv == 1
+      - GQA: 1 < heads_kv < heads_q
+    """
+    hq = getattr(spec, "heads_q", None)
+    hkv = getattr(spec, "heads_kv", None)
+
+    if hq is None or hkv is None:
+        return "Unknown"
+    try:
+        hq_i = int(hq)
+        hkv_i = int(hkv)
+    except Exception:
+        return "Unknown"
+
+    if hkv_i == hq_i:
+        return "MHA"
+    if hkv_i == 1:
+        return "MQA"
+    if 1 < hkv_i < hq_i:
+        return "GQA"
+    return "Unknown"
+
+
 def kv_cache_panel(
     spec: CanonicalModelSpec,
     *,
@@ -14,6 +41,10 @@ def kv_cache_panel(
     dtype: str,
 ):
     st.subheader("KV Cache")
+
+    # ✅ Added: attention type line (no behavior change)
+    attn = _attention_type(spec)
+    st.caption(f"Attention type: **{attn}** (heads_q={getattr(spec, 'heads_q', None)}, heads_kv={getattr(spec, 'heads_kv', None)})")
 
     est = estimate_kv_cache(
         spec=spec,

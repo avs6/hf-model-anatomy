@@ -35,6 +35,45 @@ def list_files(repo_id: str, revision: str = "main", token: Optional[str] = None
     return list_repo_files(repo_id=repo_id, revision=revision, repo_type="model", token=token)
 
 
+# -------------------------------------------------------------------
+# 🧪 NEW (additive): Test token access for gated/private models
+# -------------------------------------------------------------------
+def test_hf_token_access(
+    repo_id: str,
+    *,
+    revision: str = "main",
+    token: Optional[str],
+) -> None:
+    """
+    Lightweight token validation helper.
+
+    Purpose:
+      - Used by UI "Test token" button
+      - Verifies that the token can access repo metadata
+      - Does NOT download any files
+
+    Behavior:
+      - Returns None on success
+      - Raises RuntimeError with a clear message on failure
+    """
+    if not token:
+        raise RuntimeError("No token provided.")
+
+    try:
+        # Minimal permission check: list files only
+        _ = list_repo_files(
+            repo_id=repo_id,
+            revision=revision,
+            repo_type="model",
+            token=token,
+        )
+    except Exception as e:
+        raise RuntimeError(
+            f"Token does not have access to '{repo_id}' (rev='{revision}'). "
+            f"Details: {e}"
+        ) from e
+
+
 def fetch_minimal_files(
     repo_id: str,
     revision: str = "main",
@@ -82,7 +121,7 @@ def fetch_minimal_files(
             revision=revision,
             repo_type="model",
             cache_dir=cache_dir,
-            token=token
+            token=token,
         )
         local_paths[f] = Path(p)
 

@@ -25,7 +25,7 @@ try:
     from app.ui.shards_ui import render_shards_panel
     from app.ui.gpu_layout import gpu_budget_panel
     from app.ui.export import export_panel
-
+    from anatomy.hf.fetch import test_hf_token_access
     from anatomy.visualize.graphviz import build_architecture_diagram, DiagramOptions
 
     from app.auth import require_login, logout_button
@@ -182,6 +182,34 @@ with st.sidebar:
             if t["name"] == active_name:
                 active_token_value = t["token"]
                 break
+    # ---------------- Token Test (NEW) ----------------
+    # Minimal, non-destructive "does this token have access?"
+    # Uses list_repo_files via test_hf_token_access (no downloads).
+    col_tt1, col_tt2 = st.columns([1, 1])
+    with col_tt1:
+        test_token_btn = st.button("Test token", width="stretch", key="test_token_btn")
+    with col_tt2:
+        # show which token is currently selected
+        st.caption(f"Selected: {st.session_state.get('active_hf_token_name', '(none)')}")
+
+    if test_token_btn:
+        model_probe = (st.session_state.get("model_input") or "").strip()
+        if not model_probe:
+            st.warning("Enter a model repo/URL first, then click Test token.")
+        elif active_token_value is None:
+            st.warning("Select a token (not '(none)') to test access.")
+        else:
+            try:
+                # Use the same parsing logic as Analyze so URLs work too.
+                ref_probe = parse_model_input(str(model_probe))
+                test_hf_token_access(
+                    repo_id=str(ref_probe.repo_id),
+                    revision=str(ref_probe.revision),
+                    token=active_token_value,
+                )
+                st.success("✅ Token OK — can access this repo/revision.")
+            except Exception as e:
+                st.error(f"❌ Token test failed: {e}")
 
     analyze = st.button("Analyze", width="stretch", key="analyze_btn")
 
