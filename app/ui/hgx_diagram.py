@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 import streamlit as st
 
 
-# ---------------------------
-# Simple “HGX-style” topology
-# ---------------------------
-# - 8 GPU → 2×4 grid
-# - NVLink schematic (row + column + cross links)
-# - Portable rendering (Markdown Mermaid)
+# ---------------------------------------
+# HGX-style schematic layout (portable)
+# ---------------------------------------
+# Goals:
+# - No st.mermaid (not available in many Streamlit versions)
+# - Stable layout for GPU counts: 1,2,4,8,16 (and fallback)
+# - Avoid UI collisions / overwritten text
+# - Keep rendering lightweight: HTML cards + optional Mermaid code block
 
 
 @dataclass(frozen=True)
@@ -30,7 +32,13 @@ class GpuBox:
 # ---------- NVLink topology helpers ----------
 
 def _nvlink_pairs_8() -> List[tuple[int, int]]:
-    pairs = []
+    """
+    Schematic mesh for 8 GPUs (2x4):
+      row: 0-1-2-3 and 4-5-6-7
+      col: 0-4, 1-5, 2-6, 3-7
+      extra diagonals for "mesh feel"
+    """
+    pairs: List[tuple[int, int]] = []
     row0 = [0, 1, 2, 3]
     row1 = [4, 5, 6, 7]
 
@@ -48,7 +56,6 @@ def _nvlink_pairs_linear(n: int) -> List[tuple[int, int]]:
 
 def _render_topology_mermaid(gpus: int, show_nvlink: bool) -> str:
     lines = ["flowchart LR"]
-
     for i in range(gpus):
         lines.append(f'  G{i}["GPU{i}"]')
 
@@ -63,37 +70,89 @@ def _render_topology_mermaid(gpus: int, show_nvlink: bool) -> str:
     return "\n".join(lines)
 
 
-# ---------- GPU card HTML ----------
+# ---------- Formatting helpers ----------
+
+def _bytes_to_human_gib(b: int) -> str:
+    gib = b / (1024**3)
+    if abs(gib) < 0.01:
+        return f"{b} B"
+    return f"{gib:.2f} GiB"
+
 
 def _gpu_card_html(box: GpuBox, vram_gib: float) -> str:
     stage_txt = f"S{box.stage}" if box.stage is not None else "IDLE"
-    border = "2px solid #16a34a" if box.active else "1px solid #374151"
-    bg = "#0b1220" if box.active else "#0b0f19"
+    border = "2px solid #22c55e" if box.active else "1px solid rgba(148,163,184,.45)"
+    bg = "rgba(15,23,42,.85)" if box.active else "rgba(2,6,23,.65)"
 
+    # Slightly larger min-width helps avoid text wrapping overlap on narrow layouts
     return f"""
     <div style="
         border:{border};
-        border-radius:14px;
+        border-radius:16px;
         padding:10px 12px;
         background:{bg};
-        min-width:170px;
+        min-width:200px;
         font-family: ui-sans-serif, system-ui, -apple-system;
     ">
-      <div style="font-weight:700; margin-bottom:6px;">
-        GPU{box.idx} · {stage_txt}
+      <div style="display:flex; justify-content:space-between; align-items:baseline;">
+        <div style="font-weight:800;">GPU{box.idx}</div>
+        <div style="opacity:.9; font-size:12px;">{stage_txt}</div>
       </div>
-      <div style="opacity:.85; font-size:12px; margin-bottom:6px;">
+
+      <div style="opacity:.8; font-size:12px; margin:6px 0 8px 0;">
         VRAM: {vram_gib:.0f} GiB
       </div>
-      <div style="font-size:12px; line-height:1.45;">
-        <div><b>Reserve</b>: {box.reserve}</div>
-        <div><b>Weights</b>: {box.weights}</div>
-        <div><b>KV</b>: {box.kv}</div>
-        <div><b>Total</b>: {box.total}</div>
-        <div><b>Headroom</b>: {box.headroom}</div>
+
+      <div style="font-size:12px; line-height:1.55;">
+        <div><span style="opacity:.85;"><b>Reserve</b>:</span> {box.reserve}</div>
+        <div><span style="opacity:.85;"><b>Weights</b>:</span> {box.weights}</div>
+        <div><span style="opacity:.85;"><b>KV</b>:</span> {box.kv}</div>
+        <div><span style="opacity:.85;"><b>Total</b>:</span> {box.total}</div>
+        <div><span style="opacity:.85;"><b>Headroom</b>:</span> {box.headroom}</div>
       </div>
     </div>
     """
+
+
+def _rows_for_gpu_count(g: int) -> List[List[int]]:
+    """
+    Explicit layouts (as requested):
+      1  -> [0]
+      2  -> [0,1]
+      4  -> [0,1] / [2,3]
+      8  -> [0..3] / [4..7]
+      16 -> 4 rows of 4
+    Fallback: 1 row of up to 4 per row.
+    """
+    if g <= 0:
+        return []
+
+    if g == 1:
+        return [[0]]
+    if g == 2:
+        return [[0, 1]]
+    if g == 4:
+        return [[0, 1], [2, 3]]
+    if g == 8:
+        return [[0, 1, 2, 3], [4, 5, 6, 7]]
+    if g == 16:
+        return [
+            [0, 1, 2, 3],
+            [4, 5, 6, 7],
+            [8, 9, 10, 11],
+            [12, 13, 14, 15],
+        ]
+
+    per_row = 4 if g >= 4 else g
+    return [list(range(r, min(r + per_row, g))) for r in range(0, g, per_row)]
+
+
+def _safe_cols(n: int) -> Sequence:
+    """
+    streamlit.columns(1) works, but we still guard just in case.
+    """
+    n = max(1, int(n))
+    return st.columns(n)
 
 
 # ---------- Main renderer ----------
@@ -109,94 +168,53 @@ def render_physical_layout(
     weights_per_gpu: List[int],
     kv_per_gpu: List[int],
 ) -> None:
-    g = max(1, int(gpus))
+    g = int(max(1, gpus))
     vram_gib = float(vram_bytes) / (1024**3)
 
     st.markdown(f"**{title}**")
     st.caption(f"Topology: {gpu_profile_name} · GPUs={g}")
 
-    # IMPORTANT: unique key to avoid collisions if this is rendered in >1 panel/tab
-    nv_key = f"show_nvlink_schematic::{gpu_profile_name}::{g}::{title}"
-
     show_nvlink = st.checkbox(
         "Show NVLink connections (schematic)",
         value=True,
-        key=nv_key,
+        key="show_nvlink_schematic",
     )
 
-    # ---- Mermaid topology (portable) ----
-    st.markdown("##### NVLink / fabric (schematic)")
-    diagram = _render_topology_mermaid(g, bool(show_nvlink))
-    st.markdown(f"```mermaid\n{diagram}\n```")
+    # Mermaid diagram as code block (portable)
+    with st.expander("NVLink / fabric diagram (Mermaid code)", expanded=False):
+        diagram = _render_topology_mermaid(g, bool(show_nvlink))
+        st.markdown(f"```mermaid\n{diagram}\n```")
 
-    # ---- GPU cards ----
-    st.markdown("##### GPUs (physical placement schematic)")
-
-    def _smart(b: int) -> str:
-        gib = float(b) / (1024**3)
-        if gib < 0.01:
-            return f"{int(b)} B"
-        return f"{gib:.2f} GiB"
-
-    # Safely read arrays even if callers pass shorter lists
-    def _get_stage(i: int) -> Optional[int]:
-        return stage_of_gpu[i] if i < len(stage_of_gpu) else None
-
-    def _get_w(i: int) -> int:
-        return int(weights_per_gpu[i]) if i < len(weights_per_gpu) else 0
-
-    def _get_k(i: int) -> int:
-        return int(kv_per_gpu[i]) if i < len(kv_per_gpu) else 0
-
+    # ---- Build GPU box payloads (no overlap; one card per GPU) ----
     boxes: List[GpuBox] = []
     for i in range(g):
-        stage = _get_stage(i)
+        stage = stage_of_gpu[i] if i < len(stage_of_gpu) else None
         active = stage is not None
-        w = _get_w(i)
-        k = _get_k(i)
-        tot = int(reserve_bytes) + int(w) + int(k)
-        head = int(vram_bytes) - tot if active else 0
+
+        w = int(weights_per_gpu[i]) if i < len(weights_per_gpu) else 0
+        k = int(kv_per_gpu[i]) if i < len(kv_per_gpu) else 0
+
+        total = int(reserve_bytes) + w + k
+        head = int(vram_bytes) - total if active else 0
 
         boxes.append(
             GpuBox(
                 idx=i,
                 stage=stage,
-                reserve=_smart(int(reserve_bytes)),
-                weights=_smart(w),
-                kv=_smart(k),
-                total=_smart(tot),
-                headroom=_smart(head) if active else "—",
+                reserve=_bytes_to_human_gib(int(reserve_bytes)),
+                weights=_bytes_to_human_gib(w),
+                kv=_bytes_to_human_gib(k),
+                total=_bytes_to_human_gib(total),
+                headroom=_bytes_to_human_gib(head) if active else "—",
                 active=active,
             )
         )
 
-    # ---------------- Layout (exact shapes for 1/2/4/8/16) ----------------
-    if g == 1:
-        rows = [[0]]
-    elif g == 2:
-        rows = [[0, 1]]
-    elif g == 4:
-        rows = [[0, 1], [2, 3]]
-    elif g == 8:
-        rows = [[0, 1, 2, 3], [4, 5, 6, 7]]
-    elif g == 16:
-        rows = [
-            [0, 1, 2, 3],
-            [4, 5, 6, 7],
-            [8, 9, 10, 11],
-            [12, 13, 14, 15],
-        ]
-    else:
-        # fallback
-        rows = [list(range(g))]
+    st.markdown("##### GPUs (physical placement schematic)")
+    rows = _rows_for_gpu_count(g)
 
     for r in rows:
-        if not r:
-            continue
-        cols = st.columns(len(r))
+        cols = _safe_cols(len(r))
         for j, gpu_idx in enumerate(r):
             with cols[j]:
-                st.markdown(
-                    _gpu_card_html(boxes[gpu_idx], vram_gib),
-                    unsafe_allow_html=True,
-                )
+                st.markdown(_gpu_card_html(boxes[gpu_idx], vram_gib), unsafe_allow_html=True)

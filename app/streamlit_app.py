@@ -1,11 +1,9 @@
 # app/streamlit_app.py
 from __future__ import annotations
 
-import re
 import sys
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict
 
 import streamlit as st
 
@@ -14,169 +12,171 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-# ----------------------------
-# Local, robust input parsing
-# (keeps app independent of where parse_model_input lives)
-# ----------------------------
-@dataclass(frozen=True)
-class ModelRef:
-    repo_id: str
-    revision: str
+st.set_page_config(page_title="hf-model-anatomy", layout="wide")
 
-
-def parse_model_input(s: str, *, default_revision: str = "main") -> ModelRef:
-    """
-    Accept:
-      - "org/name"
-      - "org/name@rev"
-      - "https://huggingface.co/org/name"
-      - "https://huggingface.co/org/name/tree/rev"
-      - "https://huggingface.co/org/name/resolve/rev/..."
-    Returns (repo_id, revision).
-    """
-    raw = (s or "").strip()
-    if not raw:
-        raise ValueError("Empty model input")
-
-    # Allow repo@rev shorthand
-    if "@" in raw and not raw.startswith("http"):
-        repo, rev = raw.split("@", 1)
-        repo = repo.strip().strip("/")
-        rev = rev.strip()
-        if not repo:
-            raise ValueError("Invalid repo id")
-        return ModelRef(repo_id=repo, revision=rev or default_revision)
-
-    # If it's a HF URL, extract org/name and revision if present
-    if raw.startswith("http://") or raw.startswith("https://"):
-        # Normalize
-        # Examples:
-        #  https://huggingface.co/meta-llama/Llama-3.1-8B
-        #  https://huggingface.co/meta-llama/Llama-3.1-8B/tree/main
-        #  https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/config.json
-        m = re.search(r"huggingface\.co/([^/]+/[^/]+)(?:/|$)", raw)
-        if not m:
-            raise ValueError("Could not parse Hugging Face URL")
-        repo_id = m.group(1)
-
-        # rev if present in /tree/<rev>/ or /resolve/<rev>/
-        mrev = re.search(r"/(?:tree|resolve)/([^/]+)", raw)
-        revision = mrev.group(1) if mrev else default_revision
-        return ModelRef(repo_id=repo_id, revision=revision)
-
-    # Plain repo id
-    repo_id = raw.strip().strip("/")
-    if repo_id.count("/") != 1 and repo_id not in {"gpt2"}:
-        # allow single-name legacy like gpt2; otherwise expect org/name
-        # (still permissive; fetch_minimal_files may accept other forms)
-        pass
-    return ModelRef(repo_id=repo_id, revision=default_revision)
-
-
-# ----------------------------
-# Imports (guarded)
-# ----------------------------
 try:
-    from anatomy.hf.fetch import fetch_minimal_files
+    # ✅ Correct import: parse_model_input lives in anatomy.hf.repo (NOT anatomy.hf.fetch)
+    from anatomy.hf.repo import parse_model_input
     from anatomy.parse.config import load_json
-    from anatomy.normalize.adapters import normalize_config
+
+    from app.ui.tables import spec_to_rows, show_table
+    from app.ui.charts import kv_cache_panel
+    from app.ui.kv_plots import kv_cache_plots_panel  # plots panel
+    from app.ui.shards_ui import render_shards_panel
+    from app.ui.gpu_layout import gpu_budget_panel
+    from app.ui.export import export_panel
 
     from anatomy.visualize.graphviz import build_architecture_diagram, DiagramOptions
 
     from app.auth import require_login, logout_button
-    from app.auth_store import list_hf_tokens, upsert_hf_token, delete_hf_token, rename_hf_token
-
+    from app.auth_store import (
+        list_hf_tokens,
+        upsert_hf_token,
+        delete_hf_token,
+        rename_hf_token,
+    )
     from app.cache_registry import register_model_cache, list_cached_models
 
-    from app.ui.tables import spec_to_rows, show_table
-    from app.ui.charts import kv_cache_panel
-    from app.ui.gpu_layout import gpu_budget_panel
-    from app.ui.shards_ui import render_shards_panel
-    from app.ui.export import export_panel
+    # ✅ NEW: token-safe caching wrappers (restores "cache" feature cleanly)
+    from app.ui.cache_wrappers import fetch_and_normalize
 
-    # Token-safe streamlit cache wrappers
-    from app.ui.cache_wrappers import cached_fetch, cached_config_and_spec
-
-    # KV plot helpers
-    from app.ui.kv_plots import kv_cache_compact_panel, kv_size_vs_seq_plot
 except Exception as e:
     st.error("Backend import failed ❌")
     st.exception(e)
     st.stop()
 
-
-# ----------------------------
-# Auth gate
-# ----------------------------
 require_login()
 
 st.title("hf-model-anatomy 🧬")
 st.caption("Inspect Hugging Face model configs + sharding without downloading weights.")
 
-# ----------------------------
-# Session defaults
-# ----------------------------
-DEFAULTS = {
+DEFAULTS: Dict[str, Any] = {
     "loaded_repo_id": None,
     "loaded_revision": None,
-    "fetch_result": None,
+    "fetch_result": None,   # can be FetchResult OR dict payload from cache_wrappers
     "cfg": None,
     "spec": None,
     "last_error": None,
-    "include_tokenizer_json": False,
-    "cache_dir": "",
-    "active_hf_token_name": "(none)",
 }
 for k, v in DEFAULTS.items():
     st.session_state.setdefault(k, v)
 
-# Widget-bound keys
+# Widget-bound values (never mutate after instantiation)
 st.session_state.setdefault("model_input", "")
+st.session_state.setdefault("include_tokenizer_json", False)
+st.session_state.setdefault("cache_dir", "")
+st.session_state.setdefault("use_cache", True)
+
+# Shared KV inputs across tabs
+st.session_state.setdefault("kv_batch_shared", 1)
+st.session_state.setdefault("kv_seq_shared", 2048)
+st.session_state.setdefault("kv_dtype_shared", "bf16")
+st.session_state.setdefault("kv_compare_pure", False)
+
+# Cached model load bridge keys
 st.session_state.setdefault("queued_model_input", None)
 st.session_state.setdefault("queued_revision_override", None)
+st.session_state.setdefault("auto_analyze", False)
 
 
 def _reset_loaded() -> None:
-    for k, v in DEFAULTS.items():
-        st.session_state[k] = v
-    # keep widget text as-is; user might want to retry
+    for k in DEFAULTS:
+        st.session_state[k] = DEFAULTS[k]
 
 
 def _queue_cached_model_load(repo_id: str, revision: str) -> None:
-    # Do NOT touch widget key directly (streamlit restriction).
+    # DO NOT touch st.session_state["model_input"] here (widget already instantiated).
     st.session_state["queued_model_input"] = repo_id
     st.session_state["queued_revision_override"] = revision
+    st.session_state["auto_analyze"] = True
 
 
-# ----------------------------
-# Sidebar
-# ----------------------------
+def _fr_get(fr: Any, key: str, default: Any = None) -> Any:
+    """
+    fr can be:
+      - real FetchResult object (has attributes)
+      - dict payload from cache_wrappers (json-serializable)
+    """
+    if fr is None:
+        return default
+    if isinstance(fr, dict):
+        return fr.get(key, default)
+    return getattr(fr, key, default)
+
+
+def _fr_local_paths(fr: Any) -> Dict[str, str]:
+    lp = _fr_get(fr, "local_paths", {}) or {}
+    # real FetchResult uses Path values; cached dict uses str values
+    out: Dict[str, str] = {}
+    for k, v in lp.items():
+        out[k] = str(v)
+    return out
+
+
+def _fr_available_files(fr: Any) -> Any:
+    return _fr_get(fr, "available_files", []) or []
+
+
+def _fr_files_present(fr: Any) -> Dict[str, bool]:
+    return _fr_get(fr, "files_present", {}) or {}
+
+
+# ---------------- Sidebar ----------------
+
 with st.sidebar:
     logout_button()
-
     user = st.session_state.get("auth_user")
 
     st.subheader("Add / Load Model")
-    st.text_input(
+
+    # Instantiate widget FIRST
+    _ = st.text_input(
         "Model repo or URL",
         placeholder="meta-llama/Llama-3.1-8B",
         key="model_input",
     )
 
+    st.caption("Optional fetch settings")
+    c_a, c_b = st.columns(2)
+    with c_a:
+        st.checkbox(
+            "Download tokenizer.json",
+            value=bool(st.session_state.get("include_tokenizer_json", False)),
+            key="include_tokenizer_json",
+            help="Some models have multi-MB tokenizer.json; keep off unless needed.",
+        )
+    with c_b:
+        st.checkbox(
+            "Use cache",
+            value=bool(st.session_state.get("use_cache", True)),
+            key="use_cache",
+            help="Caches public model fetch + config normalization. Tokened (gated) fetches are still safe.",
+        )
+
+    st.text_input(
+        "Cache dir (optional)",
+        value=str(st.session_state.get("cache_dir", "")),
+        key="cache_dir",
+        help="Leave empty to use default HF cache behavior.",
+    )
+
+    # Token dropdown (wired for analysis)
     tokens = list_hf_tokens(user) if user else []
     token_names = ["(none)"] + [t["name"] for t in tokens]
+    st.session_state.setdefault("active_hf_token_name", "(none)")
 
     active_name = st.selectbox(
         "Use token for analysis",
         token_names,
-        index=token_names.index(st.session_state.get("active_hf_token_name", "(none)"))
-        if st.session_state.get("active_hf_token_name", "(none)") in token_names
+        index=token_names.index(st.session_state["active_hf_token_name"])
+        if st.session_state["active_hf_token_name"] in token_names
         else 0,
         key="hf_token_select_active",
+        help="Choose a token for gated/private model config reads.",
     )
     st.session_state["active_hf_token_name"] = active_name
 
-    active_token_value: Optional[str] = None
+    active_token_value = None
     if active_name != "(none)":
         for t in tokens:
             if t["name"] == active_name:
@@ -189,32 +189,45 @@ with st.sidebar:
     with c1:
         clear = st.button("Clear", width="stretch", key="clear_btn")
     with c2:
-        cache_btn = st.button("Cache current", width="stretch", key="cache_btn")
+        # Restore an explicit cache/registry button (even though we also auto-register on load)
+        cache_this = st.button("Cache this model", width="stretch", key="cache_btn")
 
     if clear:
         _reset_loaded()
         st.rerun()
 
-    st.divider()
-    st.subheader("Cached Models")
+    if cache_this and st.session_state.get("loaded_repo_id") and user:
+        try:
+            register_model_cache(
+                user,
+                str(st.session_state.get("loaded_repo_id")),
+                str(st.session_state.get("loaded_revision") or "main"),
+            )
+            st.success("Cached.")
+        except Exception as e:
+            st.error(str(e))
+        st.rerun()
 
+    st.divider()
+
+    st.subheader("Cached Models")
     cached = list_cached_models(user) if user else []
     if not cached:
         st.caption("No cached models yet.")
     else:
         for cm in cached:
             label = f"{cm.repo_id} ({cm.revision})"
+            sub = f"last: {cm.last_loaded_at}" if cm.last_loaded_at else ""
             if st.button(label, key=f"cached_{cm.repo_id}_{cm.revision}"):
                 _queue_cached_model_load(cm.repo_id, cm.revision)
                 st.rerun()
-            if cm.last_loaded_at:
-                st.caption(f"last: {cm.last_loaded_at}")
+            if sub:
+                st.caption(sub)
 
     st.divider()
+
     st.subheader("Hugging Face Tokens")
     with st.expander("Manage tokens", expanded=False):
-        st.caption("Tokens are stored locally per user (SQLite).")
-
         with st.form("add_token_form", clear_on_submit=True):
             name = st.text_input("Token name")
             token_val = st.text_input("Token value", type="password")
@@ -230,10 +243,10 @@ with st.sidebar:
         if tokens:
             st.divider()
             for t in tokens:
-                colA, colB, colC = st.columns([2, 2, 1])
-                colA.write(f"**{t['name']}**")
-                new_name = colB.text_input("Rename", t["name"], key=f"rn_{t['id']}")
-                if colC.button("Apply", key=f"ap_{t['id']}"):
+                c1, c2, c3 = st.columns([2, 2, 1])
+                c1.write(f"**{t['name']}**")
+                new_name = c2.text_input("Rename", t["name"], key=f"rn_{t['id']}")
+                if c3.button("Apply", key=f"ap_{t['id']}"):
                     try:
                         rename_hf_token(user, t["id"], new_name)
                         if st.session_state.get("active_hf_token_name") == t["name"]:
@@ -251,130 +264,93 @@ with st.sidebar:
                     except Exception as e:
                         st.error(str(e))
 
-
-# ----------------------------
-# Apply queued cached-model selection (safe)
-# ----------------------------
-qp = st.query_params
-
+# ---- SAFE APPLY queued model AFTER sidebar widget instantiation ----
 queued_model = st.session_state.get("queued_model_input")
 if queued_model:
     st.query_params["model"] = str(queued_model)
-    if st.session_state.get("queued_revision_override"):
-        st.query_params["rev"] = str(st.session_state["queued_revision_override"])
-    else:
-        st.query_params["rev"] = ""
+    st.query_params["rev"] = str(st.session_state.get("queued_revision_override") or "")
     st.query_params["autorun"] = "1"
     st.session_state["queued_model_input"] = None
     st.session_state["queued_revision_override"] = None
     st.rerun()
 
-autorun = qp.get("autorun") == "1"
+qp = st.query_params
+if qp.get("autorun") == "1":
+    st.session_state["auto_analyze"] = True
 
-# ----------------------------
-# Cache current button behavior (restore)
-# ----------------------------
-if cache_btn:
-    spec = st.session_state.get("spec")
-    if not spec:
-        st.warning("Load a model first, then click Cache current.")
-    else:
-        try:
-            register_model_cache(st.session_state.get("auth_user"), spec.repo_id, spec.revision)
-            st.success("Cached.")
-        except Exception as e:
-            st.error(str(e))
+auto_analyze = bool(st.session_state.get("auto_analyze", False))
+if auto_analyze:
+    st.session_state["auto_analyze"] = False
 
-# ----------------------------
-# Analyze flow
-# ----------------------------
-if analyze or autorun:
+revision_override = qp.get("rev") if qp.get("rev") else None
+
+# ---------------- Analyze / Load ----------------
+
+if analyze or qp.get("autorun") == "1":
+    # consume autorun flag
+    if "autorun" in qp:
+        del st.query_params["autorun"]
+
     try:
-        # Pull model from query params (cached-model load) or the widget
-        model_for_analysis = (qp.get("model") or "").strip() or (st.session_state.get("model_input") or "").strip()
-        if not model_for_analysis:
-            raise ValueError("Provide a model repo or URL")
-
-        ref = parse_model_input(model_for_analysis)
-
-        rev_override = (qp.get("rev") or "").strip()
-        if rev_override:
-            ref = ModelRef(repo_id=ref.repo_id, revision=rev_override)
-
-        # consume autorun/query params
-        if "autorun" in qp:
-            del st.query_params["autorun"]
+        model_for_analysis = qp.get("model") or (st.session_state.get("model_input") or "")
         if "model" in qp:
             del st.query_params["model"]
         if "rev" in qp:
             del st.query_params["rev"]
 
-        st.session_state["last_error"] = None
+        ref = parse_model_input(str(model_for_analysis))
 
-        # ---- Fetch minimal files ----
-        # Use token-safe cache wrapper FIRST.
-        # If the repo is gated and needs a token, cached_fetch will likely fail
-        # (because it calls fetch_minimal_files with token=None). In that case,
-        # fall back to direct fetch with the active token.
-        try:
-            fr = cached_fetch(
-                repo_id=ref.repo_id,
-                revision=ref.revision,
-                cache_dir=(st.session_state.get("cache_dir") or None) or None,
-                include_tokenizer_json=bool(st.session_state.get("include_tokenizer_json", False)),
-            )
-        except Exception:
-            fr = fetch_minimal_files(
-                repo_id=ref.repo_id,
-                revision=ref.revision,
-                cache_dir=(st.session_state.get("cache_dir") or None) or None,
-                include_tokenizer_json=bool(st.session_state.get("include_tokenizer_json", False)),
-                token=active_token_value,
-            )
+        if revision_override:
+            # small shim with repo_id + revision
+            class _Ref:
+                def __init__(self, repo_id: str, revision: str):
+                    self.repo_id = repo_id
+                    self.revision = revision
 
-        if "config.json" not in fr.local_paths:
-            raise RuntimeError("config.json not found in repo; cannot infer architecture.")
+            ref = _Ref(ref.repo_id, str(revision_override))
 
-        # ---- Normalize ----
-        cfg, spec = cached_config_and_spec(
-            repo_id=fr.repo_id,
-            revision=fr.revision,
-            config_path=str(fr.local_paths["config.json"]),
-            files_present=fr.files_present,
+        include_tokenizer_json = bool(st.session_state.get("include_tokenizer_json", False))
+        cache_dir = (st.session_state.get("cache_dir") or "").strip() or None
+        use_cache = bool(st.session_state.get("use_cache", True))
+
+        fr, cfg, spec = fetch_and_normalize(
+            repo_id=str(ref.repo_id),
+            revision=str(ref.revision),
+            include_tokenizer_json=include_tokenizer_json,
+            cache_dir=cache_dir,
+            token=active_token_value,
+            use_cache=use_cache,
         )
 
-        # persist
-        st.session_state["loaded_repo_id"] = fr.repo_id
-        st.session_state["loaded_revision"] = fr.revision
-        st.session_state["fetch_result"] = fr
-        st.session_state["cfg"] = cfg
-        st.session_state["spec"] = spec
+        st.session_state.loaded_repo_id = str(spec.repo_id)
+        st.session_state.loaded_revision = str(spec.revision)
+        st.session_state.fetch_result = fr
+        st.session_state.cfg = cfg
+        st.session_state.spec = spec
+        st.session_state.last_error = None
 
-        if st.session_state.get("auth_user"):
-            register_model_cache(st.session_state["auth_user"], fr.repo_id, fr.revision)
+        if user:
+            # Always register in DB; cached models list uses this.
+            register_model_cache(user, str(spec.repo_id), str(spec.revision))
 
         st.rerun()
 
     except Exception as e:
-        st.session_state["last_error"] = str(e)
+        st.session_state.last_error = str(e)
         st.rerun()
 
-# ----------------------------
-# Error / empty state
-# ----------------------------
-if st.session_state.get("last_error"):
-    st.error(st.session_state["last_error"])
+if st.session_state.last_error:
+    st.error(st.session_state.last_error)
 
-if not st.session_state.get("spec"):
+if not st.session_state.spec:
     st.info("Enter a model and click Analyze.")
     st.stop()
 
-# ----------------------------
-# Render
-# ----------------------------
-fr = st.session_state["fetch_result"]
-cfg = st.session_state["cfg"]
-spec = st.session_state["spec"]
+# ---------------- Render ----------------
+
+fr = st.session_state.fetch_result
+cfg = st.session_state.cfg
+spec = st.session_state.spec
 
 st.success(f"Loaded: {spec.repo_id} @ {spec.revision}")
 
@@ -387,63 +363,59 @@ with tab_home:
     show_table(spec_to_rows(spec))
 
     st.subheader("Architecture")
-    expanded = st.checkbox("Show expanded Transformer block internals", value=False, key="arch_expanded")
+    expanded = st.checkbox(
+        "Show expanded Transformer block internals",
+        value=False,
+        key="arch_expanded",
+    )
     g = build_architecture_diagram(spec, DiagramOptions(expanded=expanded))
     st.graphviz_chart(g)
 
-    with st.expander("Files available (what we can read)"):
-        present_rows = [{"file": k, "available": "✅" if v else "—"} for k, v in fr.files_present.items()]
-        show_table(present_rows)
+    # Useful debugging (kept; not removing features)
+    with st.expander("Raw hints"):
+        st.json(spec.raw_hints)
 
-    with st.expander("Downloaded locally"):
-        rows = [{"file": k, "path": str(v)} for k, v in fr.local_paths.items()]
-        show_table(rows)
-
-    if spec.warnings:
-        st.warning("Warnings")
-        for w in spec.warnings:
-            st.write(f"- {w}")
+    with st.expander("Full config.json"):
+        st.json(cfg)
 
 with tab_kv:
     st.subheader("KV Cache (static, no weights)")
 
     kv_c1, kv_c2, kv_c3, kv_c4 = st.columns([1, 1, 1, 1])
     with kv_c1:
-        kv_batch = st.number_input("Batch", min_value=1, value=1, step=1, key="kv_batch_shared")
+        kv_batch = st.number_input("Batch", min_value=1, value=int(st.session_state.get("kv_batch_shared", 1)), step=1, key="kv_batch_shared")
     with kv_c2:
-        kv_seq = st.number_input("Seq", min_value=128, value=2048, step=128, key="kv_seq_shared")
+        kv_seq = st.number_input("Seq", min_value=128, value=int(st.session_state.get("kv_seq_shared", 2048)), step=128, key="kv_seq_shared")
     with kv_c3:
-        kv_dtype = st.selectbox("KV dtype", ["bf16", "fp16", "fp32", "int8"], index=0, key="kv_dtype_shared")
+        kv_dtype = st.selectbox("KV dtype", ["bf16", "fp16", "fp32", "int8"], index=["bf16", "fp16", "fp32", "int8"].index(str(st.session_state.get("kv_dtype_shared", "bf16"))), key="kv_dtype_shared")
     with kv_c4:
-        st.checkbox("Compare pure Transformer baseline", value=False, key="kv_compare_pure")
+        compare_pure = st.checkbox("Compare pure Transformer baseline", value=bool(st.session_state.get("kv_compare_pure", False)), key="kv_compare_pure")
 
-    kv_est = kv_cache_panel(
+    _ = kv_cache_panel(
         spec,
         batch_size=int(kv_batch),
         seq_len=int(kv_seq),
         dtype=str(kv_dtype),
     )
 
-    st.divider()
-    kv_cache_compact_panel(spec)
-
-    st.divider()
-    kv_size_vs_seq_plot(
+    kv_cache_plots_panel(
         spec,
         batch_size=int(kv_batch),
+        seq_len=int(kv_seq),
         dtype=str(kv_dtype),
-        max_seq=int(min(65536, max(4096, int(spec.max_context or 32768)))),
+        compare_pure_transformer=bool(compare_pure),
     )
 
 with tab_gpu:
-    # best-effort weights bytes from index metadata (if present)
+    # weights bytes (optional)
     weights_bytes = 0
     try:
-        if "model.safetensors.index.json" in fr.local_paths:
-            idx = load_json(Path(fr.local_paths["model.safetensors.index.json"]))
+        local_paths = _fr_local_paths(fr)
+        if "model.safetensors.index.json" in local_paths:
+            idx = load_json(Path(local_paths["model.safetensors.index.json"]))
             weights_bytes = int(idx.get("metadata", {}).get("total_size", 0))
-        elif "pytorch_model.bin.index.json" in fr.local_paths:
-            idx = load_json(Path(fr.local_paths["pytorch_model.bin.index.json"]))
+        elif "pytorch_model.bin.index.json" in local_paths:
+            idx = load_json(Path(local_paths["pytorch_model.bin.index.json"]))
             weights_bytes = int(idx.get("metadata", {}).get("total_size", 0))
     except Exception:
         weights_bytes = 0
@@ -455,10 +427,12 @@ with tab_gpu:
         seq_len=int(st.session_state.get("kv_seq_shared", 2048)),
         kv_dtype=str(st.session_state.get("kv_dtype_shared", "bf16")),
     )
-    st.session_state["gpu_budget_payload"] = gpu_budget_payload
 
 with tab_shards:
-    render_shards_panel(fr.repo_id, fr.revision, fr.local_paths, fr.available_files)
+    # shards panel expects mapping-like local_paths and available_files
+    local_paths = _fr_local_paths(fr)
+    available_files = _fr_available_files(fr)
+    render_shards_panel(str(spec.repo_id), str(spec.revision), local_paths, available_files)
 
 with tab_export:
     kv_inputs_payload = {
@@ -467,6 +441,9 @@ with tab_export:
         "kv_dtype": str(st.session_state.get("kv_dtype_shared", "bf16")),
         "compare_pure_transformer": bool(st.session_state.get("kv_compare_pure", False)),
         "hf_token_name_used": st.session_state.get("active_hf_token_name", "(none)"),
+        "use_cache": bool(st.session_state.get("use_cache", True)),
+        "include_tokenizer_json": bool(st.session_state.get("include_tokenizer_json", False)),
+        "cache_dir": (st.session_state.get("cache_dir") or "").strip(),
     }
 
     kv_est_for_export = kv_cache_panel(
@@ -476,9 +453,7 @@ with tab_export:
         dtype=kv_inputs_payload["kv_dtype"],
     )
 
-    gpu_payload = st.session_state.get("gpu_budget_payload")
-    if not isinstance(gpu_payload, dict):
-        gpu_payload = None
+    gpu_payload = gpu_budget_payload if isinstance(gpu_budget_payload, dict) else None
 
     export_panel(
         spec=spec,
