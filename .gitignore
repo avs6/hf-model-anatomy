@@ -8,4 +8,4 @@ __pycache__/
 .hfma/
 .hfma/hfma.db
 _working
-
+app/backup/*
