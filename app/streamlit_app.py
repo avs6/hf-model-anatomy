@@ -61,6 +61,8 @@ try:
     from app.ui.attention_math import render_attention_math_panel
     from app.ui.attention_intuition import attention_intuition_panel, infer_attention_type, _render_head_sharing_plotly
     from app.ui.attention_studio import render_attention_studio
+    from app.ui.layer_stack import render_layer_stack_panel
+    from app.ui.kv_gpu_overlay import kv_vs_gpu_overlay_panel
     from app.ui.shards_ui import render_shards_panel
     from app.ui.gpu_layout import gpu_budget_panel
     from app.ui.export import export_panel
@@ -472,7 +474,15 @@ with tab_kv:
         dtype=str(kv_dtype),
         compare_pure_transformer=bool(compare_pure),
     )
-
+    
+    st.divider()
+    kv_vs_gpu_overlay_panel(
+        spec,
+        batch_size=int(kv_batch),
+        dtype=str(kv_dtype),
+    )
+    
+    st.divider()
     # ----------------------------------------
     # Option A: Attention intuition (Plotly)
     # ----------------------------------------
@@ -548,8 +558,24 @@ with tab_kv:
             seq_len=int(kv_seq),
             dtype=str(kv_dtype),
         )
+        st.divider()
+        render_layer_stack_panel(
+            spec,
+            batch_size=int(kv_batch),
+            seq_len=int(kv_seq),
+            dtype=str(kv_dtype),
+        )
+    st.divider()
+    kv_vs_gpu_overlay_panel(
+        spec,
+        batch_size=int(kv_batch),
+        dtype=str(kv_dtype),
+        key_prefix="kv_gpu_overlay_kvtab",
+    )
 
 
+
+    
 with tab_gpu:
     # weights bytes (optional)
     weights_bytes = 0
