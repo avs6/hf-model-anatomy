@@ -1,7 +1,7 @@
 # app/ui/kv_plots.py
 from __future__ import annotations
 
-from typing import List
+from typing import List, Optional
 
 import matplotlib.pyplot as plt
 import streamlit as st
@@ -18,10 +18,29 @@ def _gib_to_bytes(gib: float) -> int:
     return int(float(gib) * (1024**3))
 
 
+def _safe_int(x: object, default: int = 0) -> int:
+    try:
+        return int(x)  # type: ignore[arg-type]
+    except Exception:
+        return default
+
+
+def _attention_type(heads_q: int, heads_kv: int) -> str:
+    if heads_q <= 0 or heads_kv <= 0:
+        return "unknown"
+    if heads_kv == heads_q:
+        return "MHA"
+    if heads_kv == 1:
+        return "MQA"
+    if 1 < heads_kv < heads_q:
+        return "GQA"
+    return "unknown"
+
+
 def kv_cache_compact_panel(spec: CanonicalModelSpec) -> None:
     """
-    Small self-contained KV panel (its own widgets).
-    Kept for embedding / quick exploration.
+    Small self-contained panel (its own widgets).
+    Keep this for quick exploration / embedding in other pages.
     """
     st.subheader("KV Cache (compact)")
 
@@ -33,26 +52,35 @@ def kv_cache_compact_panel(spec: CanonicalModelSpec) -> None:
     with c3:
         dtype = st.selectbox("Dtype", ["bf16", "fp16", "fp32", "int8"], index=0, key="kv_d_compact")
 
-    est = estimate_kv_cache(spec=spec, batch_size=int(batch), seq_len=int(seq), dtype=str(dtype))
+    est = estimate_kv_cache(
+        spec=spec,
+        batch_size=int(batch),
+        seq_len=int(seq),
+        dtype=str(dtype),
+        heads_kv_override=None,
+    )
 
-    g1, g2, g3 = st.columns(3)
-    g1.metric("Total KV", format_bytes(est.bytes_total))
-    g2.metric("Per-layer", format_bytes(est.bytes_per_layer))
-    g3.metric("Δ / token", format_bytes(est.bytes_per_token))
+    heads_q = _safe_int(getattr(spec, "heads_q", None), 0)
+    attn = _attention_type(heads_q, _safe_int(est.heads_kv, 0))
+
+    g1, g2, g3, g4 = st.columns(4)
+    g1.metric("Attention", attn)
+    g2.metric("Total KV", format_bytes(est.bytes_total))
+    g3.metric("Per-layer", format_bytes(est.bytes_per_layer))
+    g4.metric("Δ / token", format_bytes(est.bytes_per_token))
 
     if est.notes:
         st.caption(est.notes)
 
 
-# -----------------------
-# Plot helpers (internal)
-# -----------------------
-
 def _plot_total_vs_per_layer(est) -> None:
-    fig, ax = plt.subplots(figsize=(5, 3))
-    ax.bar(["Total", "Per-layer"], [_bytes_to_gib(int(est.bytes_total)), _bytes_to_gib(int(est.bytes_per_layer))])
-    ax.set_ylabel("GiB")
-    ax.set_title("Total vs per-layer KV")
+    fig = plt.figure()
+    plt.bar(
+        ["Total", "Per-layer"],
+        [_bytes_to_gib(int(est.bytes_total)), _bytes_to_gib(int(est.bytes_per_layer))],
+    )
+    plt.ylabel("GiB")
+    plt.title("KV memory breakdown")
     st.pyplot(fig, clear_figure=True)
 
 
@@ -63,24 +91,33 @@ def _plot_kv_sweep(
     dtype: str,
     seqs: List[int],
     title: str,
-    budget_bytes: int | None = None,
+    budget_bytes: Optional[int] = None,
+    heads_kv_override: Optional[int] = None,
 ) -> List[int]:
+    """
+    Returns totals_bytes aligned with seqs.
+    """
     totals_bytes: List[int] = []
     totals_gib: List[float] = []
 
     for s in seqs:
-        e = estimate_kv_cache(spec=spec, batch_size=int(batch_size), seq_len=int(s), dtype=str(dtype))
-        tb = int(e.bytes_total)
-        totals_bytes.append(tb)
-        totals_gib.append(_bytes_to_gib(tb))
+        e = estimate_kv_cache(
+            spec=spec,
+            batch_size=int(batch_size),
+            seq_len=int(s),
+            dtype=str(dtype),
+            heads_kv_override=heads_kv_override,
+        )
+        totals_bytes.append(int(e.bytes_total))
+        totals_gib.append(_bytes_to_gib(int(e.bytes_total)))
 
-    fig, ax = plt.subplots(figsize=(6, 3))
-    ax.plot(seqs, totals_gib, marker="o")
+    fig = plt.figure()
+    plt.plot(seqs, totals_gib, marker="o")
     if budget_bytes is not None and int(budget_bytes) > 0:
-        ax.axhline(_bytes_to_gib(int(budget_bytes)))
-    ax.set_xlabel("Sequence length (tokens)")
-    ax.set_ylabel("KV cache (GiB)")
-    ax.set_title(title)
+        plt.axhline(_bytes_to_gib(int(budget_bytes)))
+    plt.xlabel("Sequence length (tokens)")
+    plt.ylabel("KV cache (GiB)")
+    plt.title(title)
     st.pyplot(fig, clear_figure=True)
 
     return totals_bytes
@@ -93,17 +130,24 @@ def _plot_per_layer_sweep(
     dtype: str,
     seqs: List[int],
     title: str,
+    heads_kv_override: Optional[int] = None,
 ) -> None:
     per_layer_gib: List[float] = []
     for s in seqs:
-        e = estimate_kv_cache(spec=spec, batch_size=int(batch_size), seq_len=int(s), dtype=str(dtype))
+        e = estimate_kv_cache(
+            spec=spec,
+            batch_size=int(batch_size),
+            seq_len=int(s),
+            dtype=str(dtype),
+            heads_kv_override=heads_kv_override,
+        )
         per_layer_gib.append(_bytes_to_gib(int(e.bytes_per_layer)))
 
-    fig, ax = plt.subplots(figsize=(6, 3))
-    ax.plot(seqs, per_layer_gib, marker="o")
-    ax.set_xlabel("Sequence length (tokens)")
-    ax.set_ylabel("Per-layer KV (GiB)")
-    ax.set_title(title)
+    fig = plt.figure()
+    plt.plot(seqs, per_layer_gib, marker="o")
+    plt.xlabel("Sequence length (tokens)")
+    plt.ylabel("Per-layer KV (GiB)")
+    plt.title(title)
     st.pyplot(fig, clear_figure=True)
 
 
@@ -113,49 +157,58 @@ def _plot_compare_pure_baseline(
     batch_size: int,
     dtype: str,
     seqs: List[int],
+    heads_kv_override: Optional[int] = None,
 ) -> None:
     """
-    Optional comparison:
-    - actual: uses spec.heads_kv (MQA/GQA)
-    - baseline: pretend MHA by setting heads_kv=heads_q (best-effort)
+    Optional comparison: baseline where kv_heads=heads_q (classic MHA).
+    Compares:
+      - "As configured" = current (optionally overridden) kv_heads
+      - "Baseline"      = kv_heads = heads_q
     """
+    # Actual (optionally overridden)
     actual: List[float] = []
     for s in seqs:
-        e = estimate_kv_cache(spec=spec, batch_size=int(batch_size), seq_len=int(s), dtype=str(dtype))
+        e = estimate_kv_cache(
+            spec=spec,
+            batch_size=int(batch_size),
+            seq_len=int(s),
+            dtype=str(dtype),
+            heads_kv_override=heads_kv_override,
+        )
         actual.append(_bytes_to_gib(int(e.bytes_total)))
 
-    class _SpecView:
-        def __init__(self, base: CanonicalModelSpec):
-            self.__dict__.update(base.__dict__)
-
-    baseline_spec = _SpecView(spec)
-    if getattr(spec, "heads_q", None) is not None:
-        baseline_spec.heads_kv = spec.heads_q  # pretend MHA
-
+    # Baseline: force kv_heads = heads_q
+    heads_q = _safe_int(getattr(spec, "heads_q", None), 0)
     baseline: List[float] = []
     for s in seqs:
-        e = estimate_kv_cache(spec=baseline_spec, batch_size=int(batch_size), seq_len=int(s), dtype=str(dtype))
+        e = estimate_kv_cache(
+            spec=spec,
+            batch_size=int(batch_size),
+            seq_len=int(s),
+            dtype=str(dtype),
+            heads_kv_override=(heads_q if heads_q > 0 else None),
+        )
         baseline.append(_bytes_to_gib(int(e.bytes_total)))
 
-    fig, ax = plt.subplots(figsize=(6, 3))
-    ax.plot(seqs, actual, marker="o", label="As configured (kv_heads)")
-    ax.plot(seqs, baseline, marker="o", label="Baseline (kv_heads=heads_q)")
-    ax.set_xlabel("Sequence length (tokens)")
-    ax.set_ylabel("KV cache (GiB)")
-    ax.set_title("KV vs context (baseline compare)")
-    ax.legend()
+    fig = plt.figure()
+    plt.plot(seqs, actual, marker="o", label="As configured (effective kv_heads)")
+    plt.plot(seqs, baseline, marker="o", label="Baseline (kv_heads=heads_q)")
+    plt.xlabel("Sequence length (tokens)")
+    plt.ylabel("KV cache (GiB)")
+    plt.title("KV vs context (compare baseline)")
+    plt.legend()
     st.pyplot(fig, clear_figure=True)
 
 
 def _max_seq_under_budget_bytes(*, bytes_per_token: int, budget_bytes: int) -> int:
+    """
+    bytes_total scales ~ linearly with seq for KV.
+    If bytes_per_token is delta across all layers for +1 token, then max_seq ≈ budget / bytes_per_token.
+    """
     if budget_bytes <= 0 or bytes_per_token <= 0:
         return 0
     return max(0, int(budget_bytes // bytes_per_token))
 
-
-# -----------------------
-# Public panel (required)
-# -----------------------
 
 def kv_cache_plots_panel(
     spec: CanonicalModelSpec,
@@ -166,35 +219,97 @@ def kv_cache_plots_panel(
     compare_pure_transformer: bool = False,
 ) -> None:
     """
-    Full plots panel driven by shared inputs (batch/seq/dtype).
-    This MUST render:
-      - Total vs per-layer bar
-      - KV vs context sweep
-      - Optional baseline comparison
-      - Budget overlay sweep
-      - Per-layer sweep
-      - Sweep table
+    Full KV cache plots panel driven by external/shared widgets (batch/seq/dtype),
+    matching the API expected by app/streamlit_app.py.
+
+    Phase 2.2:
+      - Adds KV heads override slider ("Attention what-if") and applies it to plots.
     """
-    st.subheader("KV Cache · Charts")
+    # -----------------------------
+    # Phase 2.2: KV heads override
+    # -----------------------------
+    heads_q = _safe_int(getattr(spec, "heads_q", None), 0)
+    configured_heads_kv = _safe_int(getattr(spec, "heads_kv", None), 0) or (heads_q if heads_q else 0)
 
-    est = estimate_kv_cache(spec=spec, batch_size=int(batch_size), seq_len=int(seq_len), dtype=str(dtype))
+    st.markdown("##### Attention what-if (KV heads)")
 
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Total KV", format_bytes(est.bytes_total))
-    m2.metric("Per-layer", format_bytes(est.bytes_per_layer))
-    m3.metric("Δ / token", format_bytes(est.bytes_per_token))
+    w1, w2, w3 = st.columns([2, 1, 1])
+    with w1:
+        apply_override = st.checkbox(
+            "Apply KV heads override (what-if)",
+            value=False,
+            key="kv_apply_heads_override",
+            help="Uses the override only for KV estimates/plots (does not mutate the model spec).",
+        )
+    with w2:
+        override_heads_kv = st.slider(
+            "KV heads (override)",
+            min_value=1,
+            max_value=max(1, heads_q) if heads_q > 0 else max(1, configured_heads_kv),
+            value=max(1, min(configured_heads_kv, heads_q)) if heads_q > 0 else max(1, configured_heads_kv),
+            step=1,
+            key="kv_heads_override_value",
+            disabled=not apply_override,
+        )
+    with w3:
+        st.caption("")
 
-    if est.notes:
-        st.caption(est.notes)
+    effective_override: Optional[int] = int(override_heads_kv) if apply_override else None
 
-    # ---- ALWAYS show these plots (not hidden behind expanders) ----
-    st.markdown("##### Total vs per-layer")
-    _plot_total_vs_per_layer(est)
+    # Baseline / configured estimate
+    est_cfg = estimate_kv_cache(
+        spec=spec,
+        batch_size=int(batch_size),
+        seq_len=int(seq_len),
+        dtype=str(dtype),
+        heads_kv_override=None,
+    )
 
-    st.markdown("##### KV vs context (sweep)")
+    # Override estimate (if enabled)
+    est_eff = estimate_kv_cache(
+        spec=spec,
+        batch_size=int(batch_size),
+        seq_len=int(seq_len),
+        dtype=str(dtype),
+        heads_kv_override=effective_override,
+    )
+
+    attn_cfg = _attention_type(heads_q, _safe_int(est_cfg.heads_kv, 0))
+    attn_eff = _attention_type(heads_q, _safe_int(est_eff.heads_kv, 0))
+
+    mA, mB, mC, mD = st.columns(4)
+    mA.metric("Attention (configured)", attn_cfg)
+    mB.metric("Attention (effective)", attn_eff)
+    mC.metric("KV heads (effective)", _safe_int(est_eff.heads_kv, 0))
+    mD.metric("Head dim", _safe_int(est_eff.head_dim, 0))
+
+    cL, cR = st.columns(2)
+    with cL:
+        st.markdown("**Configured**")
+        x1, x2, x3 = st.columns(3)
+        x1.metric("Total KV", format_bytes(int(est_cfg.bytes_total)))
+        x2.metric("Per-layer", format_bytes(int(est_cfg.bytes_per_layer)))
+        x3.metric("Δ / token", format_bytes(int(est_cfg.bytes_per_token)))
+    with cR:
+        st.markdown("**Effective (override applied)**" if apply_override else "**Effective**")
+        y1, y2, y3 = st.columns(3)
+        y1.metric("Total KV", format_bytes(int(est_eff.bytes_total)))
+        y2.metric("Per-layer", format_bytes(int(est_eff.bytes_per_layer)))
+        y3.metric("Δ / token", format_bytes(int(est_eff.bytes_per_token)))
+
+    if est_eff.notes:
+        st.caption(est_eff.notes)
+
+    st.markdown("##### Plots")
+
+    # 1) Total vs per-layer bar (use effective)
+    _plot_total_vs_per_layer(est_eff)
+
+    # 2) Sweep around current seq (kept lightweight)
     base = max(128, int(seq_len))
     seqs = sorted({128, 256, 512, 1024, 2048, 4096, 8192, base, base * 2, max(128, base // 2)})
     seqs = [s for s in seqs if 128 <= s <= 131072]
+
     _plot_kv_sweep(
         spec,
         batch_size=int(batch_size),
@@ -202,19 +317,23 @@ def kv_cache_plots_panel(
         seqs=seqs,
         title="KV cache vs context (sweep)",
         budget_bytes=None,
+        heads_kv_override=effective_override,
     )
 
+    # 3) Optional baseline comparison
     if compare_pure_transformer:
-        st.markdown("##### Optional baseline comparison (kv_heads=heads_q)")
         _plot_compare_pure_baseline(
             spec,
             batch_size=int(batch_size),
             dtype=str(dtype),
             seqs=seqs,
+            heads_kv_override=effective_override,
         )
 
-    # ---- Advanced: budget + sweep table ----
-    with st.expander("Budget & sweep (advanced)", expanded=True):
+    # -----------------------------
+    # Budget + Sweep Table (kept)
+    # -----------------------------
+    with st.expander("Budget & sweep (advanced)", expanded=False):
         b1, b2, b3 = st.columns(3)
         with b1:
             kv_budget_gib = st.number_input(
@@ -235,34 +354,34 @@ def kv_cache_plots_panel(
             )
         with b3:
             max_seq_limit = st.selectbox(
-                "Max seq to sweep",
+                "Max seq to plot",
                 [4096, 8192, 16384, 32768, 65536, 131072],
                 index=2,
                 key="kv_budget_max_seq_adv",
             )
 
         budget_bytes = 0
-        if kv_budget_gib > 0:
+        if float(kv_budget_gib) > 0:
             budget_bytes = int(_gib_to_bytes(float(kv_budget_gib)) * (float(use_pct) / 100.0))
 
         fits = "—"
         if budget_bytes > 0:
-            fits = "YES" if int(est.bytes_total) <= budget_bytes else "NO"
+            fits = "YES" if int(est_eff.bytes_total) <= int(budget_bytes) else "NO"
 
         cA, cB, cC = st.columns(3)
-        cA.metric("KV @ current", format_bytes(int(est.bytes_total)))
+        cA.metric("KV total @ current", format_bytes(int(est_eff.bytes_total)))
         cB.metric("Budget (effective)", format_bytes(int(budget_bytes)) if budget_bytes > 0 else "—")
         cC.metric("Fits?", fits)
 
-        if budget_bytes > 0 and int(est.bytes_per_token) > 0:
+        if budget_bytes > 0 and int(est_eff.bytes_per_token) > 0:
             max_seq = _max_seq_under_budget_bytes(
-                bytes_per_token=int(est.bytes_per_token),
+                bytes_per_token=int(est_eff.bytes_per_token),
                 budget_bytes=int(budget_bytes),
             )
             st.info(f"Max context under budget (approx): **{max_seq:,} tokens**")
 
-        # Sweep table domain
-        seq_lens: List[int] = [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+        # Sweep: pow2-ish up to max_seq_limit
+        seq_lens = [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
         if int(max_seq_limit) >= 32768:
             seq_lens.append(32768)
         if int(max_seq_limit) >= 65536:
@@ -271,7 +390,8 @@ def kv_cache_plots_panel(
             seq_lens.append(131072)
         seq_lens = [s for s in seq_lens if s <= int(max_seq_limit)]
 
-        st.markdown("##### Budget overlay sweep")
+        st.caption("KV storage scales ~linearly with context length (tokens).")
+
         totals_bytes = _plot_kv_sweep(
             spec,
             batch_size=int(batch_size),
@@ -279,31 +399,40 @@ def kv_cache_plots_panel(
             seqs=seq_lens,
             title="KV cache vs context (budget overlay)",
             budget_bytes=int(budget_bytes) if budget_bytes > 0 else None,
+            heads_kv_override=effective_override,
         )
 
-        st.markdown("##### Per-layer sweep")
         _plot_per_layer_sweep(
             spec,
             batch_size=int(batch_size),
             dtype=str(dtype),
             seqs=seq_lens,
             title="Per-layer KV vs context (sweep)",
+            heads_kv_override=effective_override,
         )
 
-        st.markdown("##### Sweep table")
-        rows = []
-        for s, tb in zip(seq_lens, totals_bytes):
-            e = estimate_kv_cache(spec=spec, batch_size=int(batch_size), seq_len=int(s), dtype=str(dtype))
-            rows.append(
-                {
-                    "seq_len": int(s),
-                    "total_kv": format_bytes(int(tb)),
-                    "total_kv_gib": round(_bytes_to_gib(int(tb)), 4),
-                    "per_layer_kv": format_bytes(int(e.bytes_per_layer)),
-                    "per_layer_kv_gib": round(_bytes_to_gib(int(e.bytes_per_layer)), 6),
-                }
-            )
-        st.dataframe(rows, width="stretch", hide_index=True)
+        with st.expander("Sweep table", expanded=True):
+            rows = []
+            for s, tb in zip(seq_lens, totals_bytes):
+                e = estimate_kv_cache(
+                    spec=spec,
+                    batch_size=int(batch_size),
+                    seq_len=int(s),
+                    dtype=str(dtype),
+                    heads_kv_override=effective_override,
+                )
+                rows.append(
+                    {
+                        "seq_len": int(s),
+                        "attention": _attention_type(heads_q, _safe_int(e.heads_kv, 0)),
+                        "kv_heads": int(e.heads_kv),
+                        "total_kv": format_bytes(int(tb)),
+                        "total_kv_gib": round(_bytes_to_gib(int(tb)), 4),
+                        "per_layer_kv": format_bytes(int(e.bytes_per_layer)),
+                        "per_layer_kv_gib": round(_bytes_to_gib(int(e.bytes_per_layer)), 6),
+                    }
+                )
+            st.dataframe(rows, width="stretch", hide_index=True)
 
 
 __all__ = ["kv_cache_compact_panel", "kv_cache_plots_panel"]
