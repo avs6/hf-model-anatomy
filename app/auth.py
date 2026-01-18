@@ -4,26 +4,42 @@ import bcrypt
 import streamlit as st
 
 from app.auth_store import has_any_user, get_user, create_user
+from app.auth_cookies import (
+    get_auth_cookie,
+    set_auth_cookie,
+    clear_auth_cookie,
+)
 
 
 def _set_authed(username: str) -> None:
     st.session_state["authenticated"] = True
     st.session_state["auth_user"] = username
+    set_auth_cookie({"username": username})
 
 
 def require_login() -> None:
     """
     First run: create an admin user.
     Subsequent runs: login.
+    Cookie restores session automatically.
     """
     st.session_state.setdefault("authenticated", False)
     st.session_state.setdefault("auth_user", None)
+
+    # ---- Restore from cookie (FIRST) ----
+    if not st.session_state["authenticated"]:
+        cookie = get_auth_cookie()
+        if cookie and "username" in cookie:
+            st.session_state["authenticated"] = True
+            st.session_state["auth_user"] = cookie["username"]
+            return
 
     if st.session_state["authenticated"]:
         return
 
     st.title("hf-model-anatomy 🔒")
 
+    # ---- First-time setup ----
     if not has_any_user():
         st.subheader("First-time setup")
         st.caption("Create the first admin account (stored locally).")
@@ -46,11 +62,7 @@ def require_login() -> None:
                 st.stop()
 
             pw_hash = bcrypt.hashpw(p1.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
-            try:
-                create_user(u.strip(), pw_hash)
-            except Exception as e:
-                st.error(f"Could not create user: {e}")
-                st.stop()
+            create_user(u.strip(), pw_hash)
 
             _set_authed(u.strip())
             st.success("Admin created. You are signed in.")
@@ -58,7 +70,7 @@ def require_login() -> None:
 
         st.stop()
 
-    # Normal login
+    # ---- Normal login ----
     st.subheader("Sign in")
 
     with st.form("login_form"):
@@ -83,4 +95,5 @@ def logout_button() -> None:
     if st.sidebar.button("Logout", width="stretch"):
         st.session_state["authenticated"] = False
         st.session_state["auth_user"] = None
+        clear_auth_cookie()
         st.rerun()
