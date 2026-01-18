@@ -60,6 +60,7 @@ try:
     from app.ui.kv_plots import kv_cache_plots_panel  # plots panel
     from app.ui.attention_math import render_attention_math_panel
     from app.ui.attention_intuition import attention_intuition_panel, infer_attention_type, _render_head_sharing_plotly
+    from app.ui.attention_studio import render_attention_studio
     from app.ui.shards_ui import render_shards_panel
     from app.ui.gpu_layout import gpu_budget_panel
     from app.ui.export import export_panel
@@ -533,6 +534,19 @@ with tab_kv:
             "- **GQA**: multiple Q heads share a smaller set of KV heads/groups.\n"
             "- **MQA**: all Q heads share a single KV head/group.\n"
             "\n"
+        )
+
+    st.divider()
+
+    # -----------------------------
+    # Phase 2.3.1 (Option A): Head fan-out (Plotly)
+    # -----------------------------
+    with st.expander("Attention + Shapes Studio", expanded=False):
+        render_attention_studio(
+            spec,
+            batch_size=int(kv_batch),
+            seq_len=int(kv_seq),
+            dtype=str(kv_dtype),
         )
 
 
