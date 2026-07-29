@@ -21,7 +21,7 @@ def main():
         "streamlit",
         "run",
         str(app_path),
-        "--server.port=8501",
+        "--server.port=3600",
         "--server.address=0.0.0.0",
         "--global.developmentMode=false"
     ]

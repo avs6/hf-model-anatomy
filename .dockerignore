@@ -1,0 +1,7 @@
+.git
+.venv
+__pycache__
+*.pyc
+.anatomy_cache
+.hfma
+.streamlit/secrets.toml

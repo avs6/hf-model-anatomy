@@ -9,3 +9,5 @@ __pycache__/
 .hfma/hfma.db
 _working
 app/backup/*
+*.Zone.Identifier
+*Zone.Identifier

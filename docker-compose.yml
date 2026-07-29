@@ -1,0 +1,14 @@
+services:
+  hf-model-anatomy:
+    container_name: hf-model-anatomy
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      HFMA_COOKIE_SECRET: ${HFMA_COOKIE_SECRET:-change-me-for-production}
+    ports:
+      - "3600:3600"
+    restart: unless-stopped
+    volumes:
+      - ./.hfma:/app/.hfma
+      - ./.anatomy_cache:/app/.anatomy_cache

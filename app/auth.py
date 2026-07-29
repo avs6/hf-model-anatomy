@@ -61,7 +61,7 @@ def require_login() -> None:
                 st.error("Passwords do not match.")
                 st.stop()
 
-            create_user(u.strip(), pw_hash)
+            create_user(u.strip(), p1)
 
             _set_authed(u.strip())
             st.success("Admin created. You are signed in.")
