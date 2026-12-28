@@ -14,7 +14,7 @@ cycler==0.12.1
 extra-streamlit-components==0.1.81
 filelock==3.20.3
 fonttools==4.61.1
-fsspec==2026.1.0
+fsspec==2026.6.0
 gitdb==4.0.12
 gitpython==3.1.46
 graphviz==0.21
