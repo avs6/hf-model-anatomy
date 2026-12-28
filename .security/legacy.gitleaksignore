@@ -1,0 +1,3 @@
+# Exact audited legacy locations only; new occurrences must fail.
+# Never regenerate automatically or add an exception for a real credential.
+da53682d123b906688a6cc30c854947d929931ca:.streamlit/example-secrets.toml:generic-api-key:1

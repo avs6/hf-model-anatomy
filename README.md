@@ -223,7 +223,7 @@ touch .streamlit/secrets.toml
 Secret Format
 
 ```bash
-cookie_secret = "abcdef"
+cookie_secret = "REPLACE_WITH_A_UNIQUE_RANDOM_SECRET"
 ```
 
 #### Roadmap and ToDo :
@@ -237,3 +237,5 @@ Contributions are welcome! Please fork the repository and submit a Pull Request.
 * Commit your changes.
 * Push to the branch.
 * Open a Pull Request.
+
+Generate your cookie secret locally with `python -c "import secrets; print(secrets.token_urlsafe(48))"`. Store it only in the ignored `.streamlit/secrets.toml` or your deployment secret store. See [.security/README.md](.security/README.md) to install the commit guard.
