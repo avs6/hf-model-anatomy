@@ -71,5 +71,5 @@ typer-slim==0.21.1
 typing-extensions==4.15.0
 typing-inspection==0.4.2
 tzdata==2025.3
-urllib3==2.6.3
+urllib3==2.8.0
 watchdog==6.0.0
