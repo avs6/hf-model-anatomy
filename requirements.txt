@@ -39,7 +39,7 @@ numpy==2.4.1
 orjson==3.11.5
 packaging==25.0
 pandas==2.3.3
-pillow==12.1.0
+pillow==13.0.0
 plotly==6.5.2
 pluggy==1.6.0
 protobuf==6.33.4
